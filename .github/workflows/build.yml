@@ -233,7 +233,7 @@ jobs:
           ref: ${{ needs.discover.outputs.headlamp_sha }}
           path: headlamp
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: headlamp/backend/go.mod
           cache-dependency-path: headlamp/backend/go.sum
