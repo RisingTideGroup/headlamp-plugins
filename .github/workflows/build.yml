@@ -215,7 +215,7 @@ jobs:
           cp dist/main.js "$out/"
           if [ -f dist/package.json ]; then cp dist/package.json "$out/"; else cp package.json "$out/"; fi
           node -e 'const p=require(process.argv[1]); if(!p.devDependencies?.["@kinvolk/headlamp-plugin"]){console.error("::error::package.json lacks devDependencies[\"@kinvolk/headlamp-plugin\"]; Headlamp will not load it");process.exit(1)}' "$out/package.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: plugin-${{ matrix.plugin }}
           path: ${{ runner.temp }}/out
