@@ -6,7 +6,7 @@ One bundle, built only from public images:
 |---|---|---|
 | Headlamp, with every plugin in this repo (Cloudflare Tunnel, DigitalOcean, …) | `headlamp` | `ghcr.io/risingtidegroup/headlamp:rtg-main` (this repo) |
 | `cloudflare-tunnel-manager`: creates or adopts the cluster's ONE tunnel, writes its token, keeps routes and DNS in step with `TunnelRoute` objects | `cloudflare-tunnel` | `ghcr.io/risingtidegroup/cloudflare-tunnel-manager:main` (this repo, `backends/`) |
-| `cloudflared`: the tunnel connector; it carries the traffic | `cloudflare-tunnel` | `cloudflare/cloudflared:2026.11.2` |
+| `cloudflared`: the tunnel connector; it carries the traffic | `cloudflare-tunnel` | `cloudflare/cloudflared:latest` (pulled on every pod start) |
 
 Plus the `TunnelRoute` CRD, both namespaces (restricted Pod Security, default-deny), the network
 policies and the Cilium API-server egress.

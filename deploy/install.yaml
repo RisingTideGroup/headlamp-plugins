@@ -368,7 +368,8 @@ spec:
             secretKeyRef:
               key: token
               name: cloudflared-token
-        image: cloudflare/cloudflared:2026.11.2
+        image: cloudflare/cloudflared:latest
+        imagePullPolicy: Always
         livenessProbe:
           httpGet:
             path: /ready

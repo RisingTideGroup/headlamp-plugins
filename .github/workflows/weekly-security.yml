@@ -5,14 +5,14 @@
 #   headlamp  the Headlamp commit headlamp.env resolves to: govulncheck with the Go version its
 #             Dockerfile builds with (what actually ships); drift of the fork behind upstream
 #             kubernetes-sigs/headlamp (commit count, security-related commits, latest release)
-#   images    Trivy against the images published to GHCR right now (MEDIUM+ fails), Trivy
-#             misconfig + secret scan of the repo (HIGH+ fails), cloudflared version behind latest
+#   images    Trivy against the images published to GHCR and the cloudflared image deploy/ runs
+#             (MEDIUM+ fails), Trivy misconfig + secret scan of the repo (HIGH+ fails)
 #   report    one issue, "Weekly security scan", gets a comment per run with every section;
 #             the run fails if any scan failed, so the Actions badge shows it too.
 #
 # Dependabot (dependabot.yml) still opens the update PRs; this catches what it does not cover:
 # the fork's Go stdlib/toolchain, published images (base-OS CVEs appear after publish), upstream
-# Headlamp security fixes the fork lacks, the cloudflared tag in deploy/, and deploy/ misconfig.
+# Headlamp security fixes the fork lacks, the cloudflared image, and deploy/ misconfig.
 name: Weekly security scan
 
 on:
@@ -164,7 +164,8 @@ jobs:
           owner=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
           set -a; . ./headlamp.env; set +a
           ignore=(); [ -f .trivyignore ] && ignore=(--ignorefile .trivyignore)
-          cf=$(grep -oE 'cloudflare/cloudflared:[0-9.]+' deploy/cloudflared.yaml | head -1)
+          cf=$(grep -oE 'cloudflare/cloudflared:[A-Za-z0-9._-]+' deploy/cloudflared.yaml | head -1)
+          [ -n "$cf" ] || { echo "::error::no cloudflared image in deploy/cloudflared.yaml"; exit 1; }
           imgs=("ghcr.io/$owner/headlamp:$HEADLAMP_TAG" "ghcr.io/$owner/headlamp-plugins:main" "$cf")
           for b in backends/*/; do [ -f "$b/Dockerfile" ] && imgs+=("ghcr.io/$owner/$(basename "$b"):main"); done
           echo "## Images (Trivy $TRIVY_VERSION, MEDIUM+)" > "$out"
@@ -184,7 +185,9 @@ jobs:
           echo "## cloudflared" >> "$out"
           cur=${cf##*:}
           latest=$(git ls-remote --tags --refs https://github.com/cloudflare/cloudflared | awk -F/ '{print $3}' | grep -E '^[0-9]{4}\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          if [ "$cur" = "$latest" ]; then echo "- deploy/ runs $cur (latest)" >> "$out"; else echo "- deploy/ runs $cur; latest is **$latest**" >> "$out"; fi
+          if [ "$cur" = latest ]; then echo "- deploy/ runs :latest (newest release: $latest; running pods have what they pulled at their last start)" >> "$out"
+          elif [ "$cur" = "$latest" ]; then echo "- deploy/ runs $cur (latest)" >> "$out"
+          else echo "- deploy/ runs $cur; latest is **$latest**" >> "$out"; fi
           cat "$out" >> "$GITHUB_STEP_SUMMARY"
           exit $fail
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
