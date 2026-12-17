@@ -3,7 +3,8 @@
 // signed-in person's own token and RBAC.
 //
 //   - Kubernetes objects: TunnelRoutes, the settings ConfigMap, the API-token Secret (written,
-//     never read: the browser never holds a saved token), cloudflared's scale, Services.
+//     never read: the browser never holds a saved token), cloudflared's scale, Services and the
+//     namespaces labelled exposable (the only ones a rule may target).
 //   - The manager's API (accounts, tunnels, zones, status), through the API server's service
 //     proxy, because api.cloudflare.com does not answer browsers; the manager calls it with the
 //     saved token.
@@ -11,7 +12,9 @@
 // Route validation is the manager's own (backends/cloudflare-tunnel-manager/src/rules.ts,
 // imported, not copied), so the form refuses exactly what the manager would mark Invalid.
 
-import { validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
+import { EXPOSABLE_SELECTOR, validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
+
+export { EXPOSABLE_SELECTOR };
 
 export const GROUP = 'tunnel.risingtidegroup.github.io';
 export const VERSION = 'v1alpha1';
@@ -174,10 +177,25 @@ export interface ServiceRef {
   ports: { name: string; port: number }[];
 }
 
+/**
+ * The namespaces routes may target (labelled exposable), or null if this account may not list
+ * namespaces; the manager still marks a route into any other namespace Invalid.
+ */
+export async function listExposableNamespaces(r: Request): Promise<string[] | null> {
+  try {
+    const list = await r(`/api/v1/namespaces?labelSelector=${encodeURIComponent(EXPOSABLE_SELECTOR)}`);
+    return Array.isArray(list?.items) ? (list.items as any[]).map(n => n.metadata.name) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Services a rule can target: only those in exposable namespaces when those can be listed. */
 export async function listServices(r: Request): Promise<ServiceRef[]> {
-  const list = await r('/api/v1/services');
+  const [list, exposable] = await Promise.all([r('/api/v1/services'), listExposableNamespaces(r)]);
   return ((list?.items ?? []) as any[])
     .filter(s => s?.spec?.type !== 'ExternalName' && (s?.spec?.ports ?? []).length > 0)
+    .filter(s => !exposable || exposable.includes(s.metadata.namespace))
     .map(s => ({
       namespace: s.metadata.namespace,
       name: s.metadata.name,

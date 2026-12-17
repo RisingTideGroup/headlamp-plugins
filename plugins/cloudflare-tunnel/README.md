@@ -13,10 +13,10 @@ call with the signed-in person's own credentials (bind `cloudflare-tunnel-operat
 | Section | What it does | Kubernetes API equivalent |
 |---|---|---|
 | **Cloudflare Tunnel** | State (Running / Starting / Degraded / Stopped), the tunnel's name and id, the manager's last error. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` to 2 / 0 (Stop asks first). | `PATCH …/deployments/cloudflared/scale` |
-| **Config → API Token** | **Connect** / **Replace token** writes the token. | `PATCH` (or `POST`) Secret `cloudflare-api`, `stringData.CLOUDFLARE_API_TOKEN` |
+| **Config → API Token** | **Connect** / **Replace token** writes the token. | `PATCH` (`POST` only if the bundle's empty one is missing) Secret `cloudflare-api`, `stringData.CLOUDFLARE_API_TOKEN` |
 | **Config → Accounts / Account ID** | The accounts the token can act in (or type the id). | manager `GET /api/accounts` via `…/services/http:cloudflare-tunnel-manager:http/proxy` |
 | **Config → Tunnels / Tunnel ID** | The account's tunnels, marked *this cluster* or *N routes elsewhere*, or **+ Create a new tunnel**. Picking a tunnel with someone else's routes shows them and requires **Replace its existing routes**. | manager `GET /api/tunnels?account=` |
-| **Config → Save** | Saves the settings and runs a pass at once. | `PATCH` (or `POST`) ConfigMap `cloudflare-tunnel-settings`; manager `POST /api/reconcile` |
+| **Config → Save** | Saves the settings and runs a pass at once. | `PATCH` (`POST` only if missing) ConfigMap `cloudflare-tunnel-settings`; manager `POST /api/reconcile` |
 | **Cloudflare Tunnel Rules** | Each rule: `https://host` (open, copy) → `namespace/service:port`, its state (hover for the manager's message), **Edit**, **Remove** (asks first). | `GET/PATCH/DELETE …/tunnelroutes` |
 | **Add Tunnel Rule** | Subdomain (empty = the domain itself, `*` = wildcard), Domain (the allowed zones), Service and Internal Port (picked from the cluster's Services), optional path, HTTPS to the Service. Refuses what the manager would mark Invalid. | `POST …/tunnelroutes` |
 

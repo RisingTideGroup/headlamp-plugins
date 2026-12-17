@@ -65,5 +65,5 @@ npm start                                                  # hot reload into a r
 
 Plugins run in the browser only, with the signed-in person's own Kubernetes token and RBAC.
 They run no server-side code and store no credentials in the image or the cluster.
-`do-firewall` also takes the person's own DigitalOcean token, keeps it in that browser tab
-only (sessionStorage) and sends it only to `api.digitalocean.com`.
+`do-firewall` also takes the person's own DigitalOcean token, keeps it in the page's memory
+only (never in browser storage) and sends it only to `api.digitalocean.com`.

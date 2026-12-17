@@ -1,6 +1,7 @@
 // The Kubernetes API calls the manager makes, in-cluster, with its own ServiceAccount:
 //   - list TunnelRoutes in its namespace, and write their status;
 //   - read its settings ConfigMap and the Cloudflare API token Secret (both by name);
+//   - list the namespaces labelled exposable (the only ones routes may send traffic to);
 //   - read and write ONE Secret: the cloudflared tunnel token, annotated with the tunnel id
 //     (that annotation is how the manager knows a tunnel is already its own).
 // RBAC (deploy/cloudflare-tunnel-manager.yaml in this repo) grants exactly that. The cluster CA is trusted
@@ -9,6 +10,7 @@
 import { readFileSync } from 'node:fs'
 import type { Fetch } from './cloudflare.ts'
 import type { RouteSpec, RouteStatus } from './plan.ts'
+import { EXPOSABLE_SELECTOR } from './rules.ts'
 import { API_SECRET, API_SECRET_KEY, SETTINGS_CONFIGMAP } from './settings.ts'
 
 export const GROUP = 'tunnel.risingtidegroup.github.io'
@@ -66,6 +68,19 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
         service: String(i.spec?.service ?? ''),
         ...(i.spec?.path ? { path: String(i.spec.path) } : {}),
       }))
+    },
+
+    /**
+     * The namespaces labelled exposable. Throws if they cannot be listed (e.g. RBAC not yet
+     * applied), so the pass stops before changing the tunnel rather than drop every route.
+     */
+    async exposableNamespaces(): Promise<string[]> {
+      const r = await call<{ items?: { metadata: { name: string } }[] }>(
+        'GET',
+        `/api/v1/namespaces?labelSelector=${encodeURIComponent(EXPOSABLE_SELECTOR)}`,
+      )
+      if (r.status === 404 || !Array.isArray(r.body?.items)) throw new Error('kube GET namespaces: no list returned')
+      return r.body.items.map((i) => i.metadata.name)
     },
 
     async setStatus(name: string, status: RouteStatus): Promise<void> {
