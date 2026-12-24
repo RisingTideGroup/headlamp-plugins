@@ -14,8 +14,8 @@ export function TokenPanel({ onToken }: { onToken: (token: string) => void }) {
   return (
     <Stack spacing={2} sx={{ maxWidth: 640 }}>
       <Typography>
-        Sign in with your own DigitalOcean personal access token. It stays in this browser tab only
-        (cleared when the tab closes) and is sent nowhere but api.digitalocean.com.
+        Sign in with your own DigitalOcean personal access token. It is kept in this page's memory
+        only (gone when you leave the page or reload) and is sent nowhere but api.digitalocean.com.
       </Typography>
       <Alert severity="info">
         Create a token at{' '}

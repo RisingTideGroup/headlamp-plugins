@@ -12,12 +12,14 @@
 //     the http_status:404 sentinel: a route can never send traffic to an outside origin.
 //   - Hostnames must fall in an allowed zone. (Both rules live in rules.ts, shared with the
 //     Headlamp plugin.)
+//   - The Service's namespace must be labelled exposable (rules.ts EXPOSABLE_LABEL); a route
+//     into any other namespace is Invalid and stays out of the tunnel.
 //   - DNS ownership: a record is created only where none exists; an existing record is
 //     used only if it already points at THIS tunnel; anything else is a Conflict and left
 //     alone (hand-built records stay invisible to automation). Deletion touches only
 //     records carrying the manager's comment AND pointing at this tunnel.
 
-import { validateRoute, zoneFor, type RouteSpec } from './rules.ts'
+import { EXPOSABLE_SELECTOR, serviceNamespace, validateRoute, zoneFor, type RouteSpec } from './rules.ts'
 
 export { validateRoute, zoneFor, type RouteSpec }
 
@@ -80,8 +82,11 @@ export function planTunnel(input: {
   zoneIds: Record<string, string>
   /** Existing records for every route hostname, plus every record pointing at the target. */
   dns: DnsRecord[]
+  /** Namespaces labelled exposable: the only ones a route may send traffic to. */
+  exposable: string[]
 }): Plan {
   const { routes, zones, target, zoneIds, dns } = input
+  const exposable = new Set(input.exposable)
   const statuses: Record<string, RouteStatus> = {}
   const rules: IngressRule[] = []
   const createDns: { zoneId: string; name: string }[] = []
@@ -92,6 +97,14 @@ export function planTunnel(input: {
     const invalid = validateRoute(r, zones)
     if (invalid) {
       statuses[r.name] = { state: 'Invalid', message: invalid }
+      continue
+    }
+    const ns = serviceNamespace(r.service)
+    if (ns !== null && !exposable.has(ns)) {
+      statuses[r.name] = {
+        state: 'Invalid',
+        message: `namespace "${ns}" is not exposable (an admin labels it: kubectl label namespace ${ns} ${EXPOSABLE_SELECTOR})`,
+      }
       continue
     }
     const dupKey = `${r.hostname} ${r.path ?? ''}`

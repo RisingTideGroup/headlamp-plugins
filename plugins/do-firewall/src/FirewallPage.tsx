@@ -11,6 +11,7 @@ import Typography from '@mui/material/Typography';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AllowlistTable } from './AllowlistTable';
 import {
+  DoApiError,
   DoCluster,
   getCluster,
   listClusters,
@@ -31,7 +32,7 @@ import {
   validateDraft,
 } from './model';
 import { ReviewDialog } from './ReviewDialog';
-import { readToken, writeToken } from './tokenStore';
+import { clearStoredToken } from './tokenStore';
 import { TokenPanel } from './TokenPanel';
 
 const CHOICE_KEY = 'do-firewall.cluster';
@@ -60,7 +61,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 export function FirewallPage() {
   const headlampCluster = Utils.getCluster();
-  const [token, setToken] = useState(readToken);
+  // The DO token lives only in this component's memory: gone when the page is left or reloaded.
+  const [token, setToken] = useState('');
   const [clusters, setClusters] = useState<DoCluster[] | null>(null);
   const [clusterId, setClusterId] = useState<string>('');
   const [loaded, setLoaded] = useState<Loaded | null>(null);
@@ -72,15 +74,22 @@ export function FirewallPage() {
   const [reviewOpen, setReviewOpen] = useState(0);
   const [saving, setSaving] = useState(false);
 
+  // Earlier versions kept the token in sessionStorage; remove any copy left there.
+  useEffect(clearStoredToken, []);
+
   const connect = (t: string) => {
-    writeToken(t);
+    setError(null);
     setToken(t);
   };
   const forget = () => {
-    writeToken('');
     setToken('');
     setClusters(null);
     setLoaded(null);
+  };
+  // A rejected token is dropped at once; the sign-in panel shows why.
+  const fail = (err: unknown) => {
+    setError(message(err));
+    if (err instanceof DoApiError && err.status === 401) forget();
   };
 
   useEffect(() => {
@@ -95,7 +104,7 @@ export function FirewallPage() {
           matchDoCluster(headlampCluster, list) ?? list.find(c => c.id === remembered) ?? null;
         setClusterId(pick?.id ?? '');
       })
-      .catch(err => setError(message(err)))
+      .catch(fail)
       .finally(() => setBusy(false));
   }, [token, headlampCluster]);
 
@@ -132,7 +141,7 @@ export function FirewallPage() {
       setEntries(baseline);
       setEnabled(fwEnabled);
     } catch (err) {
-      setError(message(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -217,7 +226,7 @@ export function FirewallPage() {
       );
       await load();
     } catch (err) {
-      setError(message(err));
+      fail(err);
     } finally {
       setSaving(false);
     }
@@ -226,6 +235,11 @@ export function FirewallPage() {
   if (!token) {
     return (
       <SectionBox title="DigitalOcean control-plane firewall">
+        {error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        )}
         <TokenPanel onToken={connect} />
       </SectionBox>
     );

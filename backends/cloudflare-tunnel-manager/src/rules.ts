@@ -10,6 +10,14 @@ export interface RouteSpec {
   path?: string
 }
 
+/**
+ * A route may send traffic only to a namespace carrying this label (value "true"). Only people
+ * who may label namespaces (normally cluster-admins) can make a namespace publishable, so a
+ * route author cannot expose an arbitrary namespace. deploy/ labels `headlamp`.
+ */
+export const EXPOSABLE_LABEL = 'tunnel.risingtidegroup.github.io/exposable'
+export const EXPOSABLE_SELECTOR = `${EXPOSABLE_LABEL}=true`
+
 const HOST_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
 const SERVICE_RE = /^https?:\/\/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:\d{1,5}$/
 
@@ -21,6 +29,11 @@ export function zoneFor(hostname: string, zones: string[]): string | null {
     if ((bare === z || bare.endsWith(`.${z}`)) && (!best || z.length > best.length)) best = z
   }
   return best
+}
+
+/** The namespace a route's service URL points into, or null (http_status:404, or not a service URL). */
+export function serviceNamespace(service: string): string | null {
+  return SERVICE_RE.test(service) ? (service.split('//')[1]!.split('.')[1] ?? null) : null
 }
 
 export function validateRoute(r: RouteSpec, zones: string[]): string | null {

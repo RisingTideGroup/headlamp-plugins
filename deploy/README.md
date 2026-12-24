@@ -37,23 +37,28 @@ policies and the Cilium API-server egress.
    Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
    Route Headlamp itself first (`headlamp / headlamp`, port `4466`) and put that hostname behind
    a Cloudflare Access policy.
+   Only namespaces labelled `tunnel.risingtidegroup.github.io/exposable=true` can be published
+   (the bundle labels `headlamp`). To publish another one, an admin runs once:
+   `kubectl label namespace <ns> tunnel.risingtidegroup.github.io/exposable=true`. That also lets
+   `cloudflared` reach it; if the namespace has its own default-deny NetworkPolicy, add an
+   ingress allow from `cloudflared` there too. A rule into an unlabelled namespace shows Invalid.
 5. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` (2 / 0).
 
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
 `CreateContainerConfigError` and start by themselves once it exists.
 
-Without the UI, the same settings are one Secret and one ConfigMap:
+Without the UI, fill in the (empty) Secret and ConfigMap the bundle ships:
 
 ```bash
-kubectl -n cloudflare-tunnel create secret generic cloudflare-api --from-literal=CLOUDFLARE_API_TOKEN=<token>
-kubectl -n cloudflare-tunnel create configmap cloudflare-tunnel-settings \
-  --from-literal=CLOUDFLARE_ACCOUNT_ID=<32-hex account id> --from-literal=TUNNEL_NAME=<unique name>
+kubectl -n cloudflare-tunnel patch secret cloudflare-api -p '{"stringData":{"CLOUDFLARE_API_TOKEN":"<token>"}}'
+kubectl -n cloudflare-tunnel patch configmap cloudflare-tunnel-settings \
+  -p '{"data":{"CLOUDFLARE_ACCOUNT_ID":"<32-hex account id>","TUNNEL_NAME":"<unique name>"}}'
 ```
 
 ## Settings
 
-All read live by the manager every pass (no restart). Neither object is part of the bundle, so
-re-applying it never resets them.
+All read live by the manager every pass (no restart). The bundle ships both objects empty (no
+data field), so re-applying it never resets what was saved.
 
 | Setting | Where | Default |
 |---|---|---|
@@ -71,13 +76,20 @@ manifest's value is unchanged.
 ## Who may use the page
 
 Every action is a Kubernetes API call with the signed-in person's own credentials.
-`cluster-admin` has all of it; for anyone else bind the `cloudflare-tunnel-operator` ClusterRole
-(TunnelRoutes; the manager's service proxy; the settings ConfigMap and token Secret by name;
-`cloudflared`'s scale; listing Services):
+`cluster-admin` has all of it; for anyone else bind both `cloudflare-tunnel-operator` roles:
+the Role in `cloudflare-tunnel` (TunnelRoutes; the manager's service proxy; the settings
+ConfigMap and token Secret by name, patch only; `cloudflared`'s scale) and the ClusterRole
+(listing Services and namespaces, for the Service picker). Neither can create Secrets or
+ConfigMaps anywhere.
 
 ```bash
+kubectl -n cloudflare-tunnel create rolebinding cloudflare-tunnel-operator-<who> --role cloudflare-tunnel-operator --user <who>
 kubectl create clusterrolebinding cloudflare-tunnel-operator-<who> --clusterrole cloudflare-tunnel-operator --user <who>
 ```
+
+Upgrading from a bundle where `cloudflare-tunnel-operator` was one ClusterRole: anyone bound to
+it before needs the RoleBinding above as well (`kubectl get clusterrolebindings -o wide | grep
+cloudflare-tunnel-operator` lists them).
 
 ## Upgrades
 

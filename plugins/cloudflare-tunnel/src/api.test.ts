@@ -127,6 +127,27 @@ describe('rules', () => {
     ]);
   });
 
+  it('lists only Services in namespaces labelled exposable, when namespaces can be listed', async () => {
+    const services = {
+      items: [
+        { metadata: { namespace: 'headlamp', name: 'headlamp' }, spec: { ports: [{ port: 4466 }] } },
+        { metadata: { namespace: 'kube-system', name: 'kube-dns' }, spec: { ports: [{ port: 53, protocol: 'TCP' }] } },
+      ],
+    };
+    const { request, calls } = fake({
+      '/api/v1/services': services,
+      '/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue': { items: [{ metadata: { name: 'headlamp' } }] },
+    });
+    expect((await listServices(request)).map(s => `${s.namespace}/${s.name}`)).toEqual(['headlamp/headlamp']);
+    expect(calls.map(c => c.path)).toContain('/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue');
+    // No permission to list namespaces: every Service is offered; the manager still refuses.
+    const denied: Request = async path => {
+      if (path.startsWith('/api/v1/namespaces')) throw Object.assign(new Error('forbidden'), { status: 403 });
+      return services;
+    };
+    expect(await listServices(denied)).toHaveLength(2);
+  });
+
   it('maps an object with no status to Pending', () => {
     expect(toRoute({ metadata: { name: 'x' }, spec: {} }).state).toBe('Pending');
   });
