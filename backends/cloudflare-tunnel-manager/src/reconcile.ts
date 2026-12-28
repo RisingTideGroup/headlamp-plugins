@@ -64,6 +64,7 @@ export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube
   if (tokenChanged) log(`wrote the tunnel token to Secret ${cfg.tokenSecretName}`)
 
   const routes = await kube.listRoutes()
+  const exposable = await kube.exposableNamespaces()
 
   // The zones routes may use: the allowlist if one is set, else every zone the token can see.
   const visible = await cf.listZones()
@@ -84,7 +85,7 @@ export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube
   }
   for (const zid of Object.values(zoneIds)) add(await cf.recordsPointingAt(zid, target))
 
-  const plan = planTunnel({ routes, zones, target, zoneIds, dns })
+  const plan = planTunnel({ routes, zones, target, zoneIds, dns, exposable })
 
   let ingressChanged = false
   if (!sameIngress(current, plan.ingress)) {

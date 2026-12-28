@@ -8,8 +8,16 @@
 #   Secret    cloudflare-api              CLOUDFLARE_API_TOKEN (write-only from the UI)
 #   ConfigMap cloudflare-tunnel-settings  CLOUDFLARE_ACCOUNT_ID, TUNNEL_ID | TUNNEL_NAME,
 #                                         TUNNEL_ZONES (optional), TUNNEL_ADOPT
-# Neither is in this bundle, so re-applying it never resets them. The manager reads both live
-# every pass and runs unconfigured (reporting what is missing) until they exist.
+# The bundle ships both EMPTY (no data field), so the people who configure it need only
+# `patch` on these two names, never `create`, and re-applying the bundle never resets what was
+# saved (kubectl apply leaves a field alone that the bundle never set). The manager reads both
+# live every pass and runs unconfigured (reporting what is missing) until they are filled in.
+#
+# Routes may target only Services in namespaces labelled
+#   tunnel.risingtidegroup.github.io/exposable=true
+# (headlamp is, in namespaces.yaml). Any other is reported Invalid and left out of the tunnel.
+# Labelling needs `patch namespaces`, normally cluster-admin; cloudflared's NetworkPolicy
+# (network-policies.yaml) admits the same labelled namespaces.
 # The token's permissions: Account → Cloudflare Tunnel: Edit; Zone → Zone: Read, DNS: Edit.
 #
 # A rule (Headlamp → Cloudflare Tunnel → Add Tunnel Rule, or kubectl):
@@ -17,6 +25,7 @@
 #   kind: TunnelRoute
 #   metadata: { name: portal, namespace: cloudflare-tunnel }
 #   spec: { hostname: portal.example.com, service: http://portal.apps.svc.cluster.local:3000 }
+#   (namespace apps must be labelled exposable)
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -65,6 +74,22 @@ spec:
                 message: { type: string }
                 lastReconciled: { type: string }
 ---
+# Filled in from Headlamp (Config). Shipped empty; see the top of this file.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: cloudflare-api
+  namespace: cloudflare-tunnel
+  labels: { app.kubernetes.io/part-of: headlamp-plugins }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cloudflare-tunnel-settings
+  namespace: cloudflare-tunnel
+  labels: { app.kubernetes.io/part-of: headlamp-plugins }
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata: { name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
@@ -101,6 +126,23 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: { name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: cloudflare-tunnel-manager }
+subjects:
+  - { kind: ServiceAccount, name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
+---
+# Which namespaces are labelled exposable. Without it the manager stops each pass before
+# changing the tunnel, so an upgrade applied out of order never drops a working route.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: cloudflare-tunnel-manager-namespaces }
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: cloudflare-tunnel-manager-namespaces }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cloudflare-tunnel-manager-namespaces }
 subjects:
   - { kind: ServiceAccount, name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
 ---
@@ -170,12 +212,17 @@ spec:
             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
       ports: [{ protocol: TCP, port: 443 }]
 ---
-# For the people who use the Headlamp page (cluster-admin already has all of it). Not bound:
+# For the people who use the Headlamp page (cluster-admin already has all of it). Not bound;
+# grant someone both:
+#   kubectl -n cloudflare-tunnel create rolebinding cloudflare-tunnel-operator-<who> \
+#     --role cloudflare-tunnel-operator --user <who>
 #   kubectl create clusterrolebinding cloudflare-tunnel-operator-<who> \
 #     --clusterrole cloudflare-tunnel-operator --user <who>
+# Everything is limited to the cloudflare-tunnel namespace and, where Kubernetes allows, to
+# objects by name. It cannot create Secrets or ConfigMaps: the bundle ships the two it writes.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata: { name: cloudflare-tunnel-operator }
+kind: Role
+metadata: { name: cloudflare-tunnel-operator, namespace: cloudflare-tunnel }
 rules:
   - apiGroups: [tunnel.risingtidegroup.github.io]
     resources: [tunnelroutes]
@@ -189,9 +236,6 @@ rules:
     resourceNames: [cloudflare-tunnel-settings]
     verbs: [get, patch]
   - apiGroups: [""]
-    resources: [configmaps, secrets]
-    verbs: [create]
-  - apiGroups: [""]
     resources: [secrets]
     resourceNames: [cloudflare-api]
     verbs: [patch]
@@ -203,6 +247,12 @@ rules:
     resources: [deployments/scale]
     resourceNames: [cloudflared]
     verbs: [get, patch]
+---
+# The rule form's Service picker: Services in every namespace, and which namespaces are exposable.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: cloudflare-tunnel-operator }
+rules:
   - apiGroups: [""]
-    resources: [services]
+    resources: [services, namespaces]
     verbs: [list]

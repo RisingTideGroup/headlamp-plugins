@@ -5,7 +5,7 @@ import { makeCloudflare, type Cloudflare } from '../src/cloudflare.ts'
 import { makeKube, type Kube } from '../src/kube.ts'
 import { MANAGED_COMMENT, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
 
-function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null }) {
+function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null; exposable?: string[] | Error }) {
   const state = {
     tunnel: opts.tunnel ? { id: 't1', name: 'dev-cluster' } : null as null | { id: string; name: string },
     ingress: [...(opts.ingress ?? [])] as IngressRule[],
@@ -30,6 +30,7 @@ function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[];
   } as unknown as Cloudflare
   const kube = {
     async listRoutes() { return opts.routes },
+    async exposableNamespaces() { if (opts.exposable instanceof Error) throw opts.exposable; return opts.exposable ?? ['apps', 'y'] },
     async setStatus(n: string, s: RouteStatus) { state.statuses[n] = s },
     async ownedTunnelId() { return state.owned },
     async ensureTokenSecret(_n: string, t: string, id: string) { if (state.secret === t && state.owned === id) return false; state.secret = t; state.owned = id; state.writes.push('secret'); return true },
@@ -117,6 +118,37 @@ test('an empty unowned tunnel is taken without the flag; TUNNEL_ID selects it; n
 })
 
 // --- the HTTP clients ------------------------------------------------------------------
+
+test('namespaces cannot be listed (e.g. RBAC not applied yet): the pass fails and the tunnel is left as it is', async () => {
+  const { cf, kube, state } = fakes({ tunnel: true, routes: ROUTES })
+  await reconcile(CFG, cf, kube)
+  const before = JSON.stringify({ ingress: state.ingress, dns: state.dns })
+  const k2 = { ...kube, exposableNamespaces: async () => { throw new Error('kube GET /api/v1/namespaces failed (403): forbidden') } } as unknown as Kube
+  await assert.rejects(reconcile(CFG, cf, k2), /403/)
+  assert.equal(JSON.stringify({ ingress: state.ingress, dns: state.dns }), before, 'no route or DNS record dropped')
+})
+
+test('an unlabelled namespace takes its route out of the tunnel', async () => {
+  const { cf, kube, state } = fakes({ tunnel: true, routes: ROUTES, exposable: [] })
+  await reconcile(CFG, cf, kube)
+  assert.deepEqual(state.ingress.map((i) => i.hostname ?? '*'), ['*'])
+  assert.equal(state.statuses.portal!.state, 'Invalid')
+})
+
+test('kube client: lists only namespaces labelled exposable; an error throws', async () => {
+  const urls: string[] = []
+  let status = 200
+  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (url) => {
+    urls.push(url.replace('https://k', ''))
+    return status === 200
+      ? new Response(JSON.stringify({ items: [{ metadata: { name: 'headlamp' } }, { metadata: { name: 'apps' } }] }))
+      : new Response(JSON.stringify({ message: 'forbidden' }), { status })
+  }, () => 'sa-token')
+  assert.deepEqual(await kube.exposableNamespaces(), ['headlamp', 'apps'])
+  assert.deepEqual(urls, ['/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue'])
+  status = 403
+  await assert.rejects(kube.exposableNamespaces(), /403/)
+})
 
 test('cloudflare client: bearer auth, Cloudflare errors surfaced without the token', async () => {
   const seen: { url: string; init: RequestInit }[] = []

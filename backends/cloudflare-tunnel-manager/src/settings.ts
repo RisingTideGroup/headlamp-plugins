@@ -1,7 +1,7 @@
 // The manager's settings, written by the Headlamp plugin (or kubectl) into ConfigMap
 // `cloudflare-tunnel-settings` and read live on every pass, so a change applies within one
-// interval and needs no restart. The bundle (deploy/) never ships this ConfigMap or the
-// token Secret, so re-applying the bundle never resets what was saved from the UI.
+// interval and needs no restart. The bundle (deploy/) ships this ConfigMap and the token Secret
+// empty (no data field), so re-applying it never resets what was saved from the UI.
 //
 //   CLOUDFLARE_ACCOUNT_ID  the account the tunnel lives in (32 hex characters)
 //   TUNNEL_ID              use this existing tunnel …

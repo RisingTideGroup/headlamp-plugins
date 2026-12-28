@@ -27,6 +27,7 @@ import {
   createRule,
   DEFAULT_REPLICAS,
   deleteRule,
+  EXPOSABLE_SELECTOR,
   DeploymentState,
   getConnector,
   getStatus,
@@ -439,7 +440,11 @@ function RuleDialog(props: {
             size="small"
             value={svc ? form.service : ''}
             disabled={!services}
-            helperText={services ? 'The cluster Service traffic goes to.' : 'Loading Services…'}
+            helperText={
+              services
+                ? `The cluster Service traffic goes to. Only namespaces labelled ${EXPOSABLE_SELECTOR} can be published.`
+                : 'Loading Services…'
+            }
             onChange={e => {
               const next = services?.find(s => `${s.namespace}/${s.name}` === e.target.value);
               setForm({ ...form, service: e.target.value, port: next?.ports.length === 1 ? String(next.ports[0].port) : '' });

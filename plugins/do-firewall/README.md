@@ -12,9 +12,10 @@ Headlamp. DigitalOcean's control panel has no screen for it; otherwise it is API
 
 ## Signing in
 
-Paste your **own** DigitalOcean personal access token. It is kept in this browser tab only
-(sessionStorage, cleared when the tab closes) and sent only to `api.digitalocean.com`, straight
-from the browser (not through Headlamp's backend). **Forget my token** clears it immediately.
+Paste your **own** DigitalOcean personal access token. It is kept only in the page's memory,
+never in browser storage: it is gone when you leave the DO Firewall page or reload, and dropped
+as soon as DigitalOcean rejects it. It is sent only to `api.digitalocean.com`, straight from the
+browser (not through Headlamp's backend). **Forget my token** clears it immediately.
 
 Create one at cloud.digitalocean.com → API → Tokens, with custom scopes:
 

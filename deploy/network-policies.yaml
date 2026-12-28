@@ -1,13 +1,15 @@
 # Default-deny in both namespaces, then one allow per edge. "The internet" means 0.0.0.0/0
 # MINUS every private range, so it never reaches another pod, the nodes or cloud metadata.
 #
-#   cloudflared               -> internet (Cloudflare edge), headlamp:4466
+#   cloudflared               -> internet (Cloudflare edge), headlamp:4466, any pod in a
+#                                namespace labelled tunnel.risingtidegroup.github.io/exposable=true
 #   cloudflare-tunnel-manager -> internet :443 (Cloudflare API; cloudflare-tunnel-manager.yaml),
 #                                the API server (apiserver-egress.yaml)
 #   headlamp                  <- cloudflared; -> the API server (apiserver-egress.yaml)
 #   everyone                  -> kube-dns :53
-# More routes through the tunnel need their own allow from cloudflared (NetworkPolicies add up):
-# add a policy in cloudflare-tunnel for cloudflared's egress and one in the target namespace for ingress.
+# Publishing another namespace: label it exposable. cloudflared may then reach it, and the
+# manager accepts routes into it. If that namespace has its own default-deny, it also needs an
+# ingress allow from cloudflared (like ingress-from-cloudflared below).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: default-deny, namespace: cloudflare-tunnel }
@@ -42,6 +44,8 @@ spec:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: headlamp } }
           podSelector: { matchLabels: { app.kubernetes.io/name: headlamp } }
       ports: [{ protocol: TCP, port: 4466 }]
+    - to:
+        - namespaceSelector: { matchLabels: { tunnel.risingtidegroup.github.io/exposable: "true" } }
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

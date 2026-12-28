@@ -1,23 +1,17 @@
 /**
- * The person's own DO token lives in sessionStorage: it is gone when the tab
- * closes, never leaves this browser except as the Authorization header to
- * api.digitalocean.com, and is never written to the cluster or logged.
+ * The person's own DO token is kept only in FirewallPage's memory (React state): it is gone
+ * when they leave the page or reload, is dropped when DigitalOcean rejects it, never leaves this
+ * browser except as the Authorization header to api.digitalocean.com, and is never written to
+ * storage, the cluster or a log.
+ *
+ * Earlier versions kept it in sessionStorage under this key; clear any copy still there.
  */
-const KEY = 'do-firewall.token';
+const LEGACY_KEY = 'do-firewall.token';
 
-export function readToken(): string {
+export function clearStoredToken(): void {
   try {
-    return window.sessionStorage.getItem(KEY) ?? '';
+    window.sessionStorage.removeItem(LEGACY_KEY);
   } catch {
-    return '';
-  }
-}
-
-export function writeToken(token: string): void {
-  try {
-    if (token) window.sessionStorage.setItem(KEY, token);
-    else window.sessionStorage.removeItem(KEY);
-  } catch {
-    /* storage blocked: the token then lasts only for this page view */
+    /* storage blocked: nothing was stored */
   }
 }

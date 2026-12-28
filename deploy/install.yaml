@@ -13,6 +13,7 @@ metadata:
   labels:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
+    tunnel.risingtidegroup.github.io/exposable: "true"
   name: headlamp
 ---
 apiVersion: apiextensions.k8s.io/v1
@@ -156,9 +157,10 @@ rules:
   - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: cloudflare-tunnel-operator
+  namespace: cloudflare-tunnel
 rules:
 - apiGroups:
   - tunnel.risingtidegroup.github.io
@@ -193,13 +195,6 @@ rules:
   - patch
 - apiGroups:
   - ""
-  resources:
-  - configmaps
-  - secrets
-  verbs:
-  - create
-- apiGroups:
-  - ""
   resourceNames:
   - cloudflare-api
   resources:
@@ -223,10 +218,29 @@ rules:
   verbs:
   - get
   - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudflare-tunnel-manager-namespaces
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cloudflare-tunnel-operator
+rules:
 - apiGroups:
   - ""
   resources:
   - services
+  - namespaces
   verbs:
   - list
 ---
@@ -243,6 +257,36 @@ subjects:
 - kind: ServiceAccount
   name: cloudflare-tunnel-manager
   namespace: cloudflare-tunnel
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cloudflare-tunnel-manager-namespaces
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cloudflare-tunnel-manager-namespaces
+subjects:
+- kind: ServiceAccount
+  name: cloudflare-tunnel-manager
+  namespace: cloudflare-tunnel
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/part-of: headlamp-plugins
+  name: cloudflare-tunnel-settings
+  namespace: cloudflare-tunnel
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/part-of: headlamp-plugins
+  name: cloudflare-api
+  namespace: cloudflare-tunnel
+type: Opaque
 ---
 apiVersion: v1
 kind: Service
@@ -606,6 +650,10 @@ spec:
       podSelector:
         matchLabels:
           app.kubernetes.io/name: headlamp
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          tunnel.risingtidegroup.github.io/exposable: "true"
   podSelector:
     matchLabels:
       app.kubernetes.io/name: cloudflared
