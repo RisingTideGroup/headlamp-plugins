@@ -16,7 +16,7 @@ Rising Tide's [Headlamp](https://headlamp.dev) plugins, and the Headlamp image b
 
 [`headlamp-install.ps1`](installer) sets up a new cluster in one run: it asks for the kubeconfig, a
 Cloudflare API token and a hostname, installs everything below, and publishes Headlamp at that
-hostname behind a Cloudflare Access login.
+hostname.
 
 By hand, [`deploy/`](deploy) installs Headlamp (this repo's image, every plugin included), the
 cluster's Cloudflare Tunnel (`cloudflared` + `cloudflare-tunnel-manager`) and

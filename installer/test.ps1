@@ -23,18 +23,6 @@ foreach ($bad in '10.0.0.1', '172.20.0.1', '2001:db8::1', '1', 'x') { Throws "ad
 $zones = [pscustomobject]@{ name = 'example.com' }, [pscustomobject]@{ name = 'sub.example.com' }
 Same 'longest zone' (Find-Zone a.sub.example.com $zones).name sub.example.com
 Assert 'no zone for a mere suffix' (-not (Find-Zone badexample.com $zones))
-Same 'access rules' (@(ConvertTo-AccessRule 'A@x.com, @y.com') | ConvertTo-Json -Depth 5 -Compress) '[{"email":{"email":"a@x.com"}},{"email_domain":{"domain":"y.com"}}]'
-foreach ($bad in 'x.com', 'a@', '*', '@') { Throws "rule $bad refused" { ConvertTo-AccessRule $bad } 'neither' }
-function App($Type, $Domain) { [pscustomobject]@{ type = $Type; domain = $Domain; destinations = @() } }
-Same 'own application first' (Find-AccessApp h.example.com @((App self_hosted *.example.com), (App self_hosted h.example.com))).domain h.example.com
-Same 'wildcard application' (Find-AccessApp h.example.com @(App self_hosted *.example.com)).domain '*.example.com'
-Assert 'one path is not covered' (-not (Find-AccessApp h.example.com @(App self_hosted h.example.com/admin)))
-Assert 'a bookmark protects nothing' (-not (Find-AccessApp h.example.com @(App bookmark h.example.com)))
-Same 'login' (Get-Answer 302 'https://team.cloudflareaccess.com/cdn-cgi/access/login/h') login
-Same 'lookalike login' (Get-Answer 302 'https://evilcloudflareaccess.com/') open
-Same 'login in the path only' (Get-Answer 302 'https://evil.com/a.cloudflareaccess.com/') open
-Same 'plain answer' (Get-Answer 200 $null) open
-Same 'Cloudflare error' (Get-Answer 530 $null) down
 # The real HTTP call, to a server that answers as Cloudflare does: once with an error, once well.
 function Get-Port { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $l.LocalEndpoint.Port; $l.Stop() }
 $web = Get-Port
@@ -91,7 +79,7 @@ try {
     }
 
     # --- the stand-ins ---
-    $script:Said = @(); $script:Calls = @(); $script:Answers = @(); $script:Controllers = $false; $script:Url = 'login'
+    $script:Said = @(); $script:Calls = @(); $script:Answers = @(); $script:Controllers = $false; $script:On = $true
     $script:Firewall = @('192.0.2.50/32')
     function Write-Host($Object) { $script:Said += "$Object" }
     function Read-Host($Prompt, [switch]$AsSecureString) {
@@ -100,7 +88,7 @@ try {
         $a, $script:Answers = $script:Answers; $script:Said += "$Prompt $a"; $a
     }
     function Get-PublicAddress { '192.0.2.77' }
-    function Test-PublicUrl { $script:Url }
+    function Test-PublicUrl { $true }
     function Set-Status($Kind, $Namespace, $Name, $Status) {
         [IO.File]::WriteAllText("$dir/patch", (@{ status = $Status } | ConvertTo-Json -Depth 5))
         $a = 'patch', $Kind, $Name, '--subresource=status', '--type=merge', '--patch-file', "$dir/patch"; if ($Namespace) { $a += '-n', $Namespace }
@@ -117,32 +105,28 @@ try {
     }
     function Invoke-Api($Base, $Token, $Method, $Path, $Body) {
         $script:Calls += [pscustomobject]@{ Call = "$Method $(($Path -split '\?')[0])"; Token = $Token; Body = "$($Body | ConvertTo-Json -Depth 10 -Compress)" }
-        $me = @{ id = 'c1'; name = 'test'; region = 'nyc1'; vpc_uuid = 'v1'; endpoint = $server; control_plane_firewall = @{ enabled = $true; allowed_addresses = $script:Firewall } }
+        $me = @{ id = 'c1'; name = 'test'; region = 'nyc1'; vpc_uuid = 'v1'; endpoint = $server; isolated_workers = $true; control_plane_firewall = @{ enabled = $script:On; allowed_addresses = $script:Firewall } }
         $gw = { param($vpc, $ip) @{ state = 'ACTIVE'; vpcs = @(@{ vpc_uuid = $vpc }); egresses = @{ public_gateways = @(@{ ipv4 = $ip }) } } }
         $r = switch -Wildcard ("$Method $Path") {
             'GET /kubernetes/clusters[?]*' { @{ kubernetes_clusters = @(@{ id = 'c0'; name = 'client'; endpoint = 'https://other.example.com' }, $me) } }
             'GET /kubernetes/clusters/c1' { @{ kubernetes_cluster = $me } }
-            'PUT /kubernetes/clusters/c1' { $script:Firewall = $Body.control_plane_firewall.allowed_addresses; @{} }
-            'GET /vpc_nat_gateways*' { @{ vpc_nat_gateways = @((& $gw v1 192.0.2.10), (& $gw v2 192.0.2.99)) } }
+            'PUT /kubernetes/clusters/c1' { $script:Firewall = $Body.control_plane_firewall.allowed_addresses; $script:On = $Body.control_plane_firewall.enabled; @{} }
+            'GET /vpc_nat_gateways*' { @{ vpc_nat_gateways = @((& $gw $script:NatVpc 192.0.2.10), (& $gw v2 192.0.2.99)) } }
             'GET /zones*' { @{ result = @(@{ name = 'example.com'; account = @{ id = 'acct'; name = 'Acme' } }) } }
             'GET /accounts/acct/cfd_tunnel*name=taken*' { @{ result = @(@{ name = 'taken' }) } }
             'GET /accounts/acct/cfd_tunnel*' { @{ result = @() } }
-            '* /accounts/acct/access/apps*' {
-                if ($Token -ne 'access-token') { $e = New-Object Exception 'HTTP 403'; $e.Data['Status'] = 403; throw $e }
-                @{ result = @() }
-            }
             default { throw "no such call: $_" }
         }
         $r | ConvertTo-Json -Depth 10 | ConvertFrom-Json
     }
     function Calls($Call) { @($script:Calls | Where-Object { $_.Call -eq $Call }) }
-    function Run($Text) { $script:Said = @(); $script:Answers = @($Text -split ' '); Install-Stack; Assert 'every answer used' (-not $script:Answers) }
+    function Run($Text) { $script:Said = @(); $script:Answers = @($Text -split ' ' | Where-Object { $_ }); Install-Stack; Assert 'every answer used' (-not $script:Answers) }
     function Refused($What, $Text, $Like) {
         Throws $What { Run $Text } $Like
         Assert '  nothing installed' (-not (Get-Object namespace headlamp))
     }
-    $env:CLOUDFLARE_API_TOKEN = 'cf-token'; $env:CLOUDFLARE_ACCESS_TOKEN = 'access-token'; $env:DIGITALOCEAN_ACCESS_TOKEN = 'do-token'
-    $Hostname = 'headlamp.example.com'; $Allow = '@example.com'; $Tunnel = 'test'
+    $env:CLOUDFLARE_API_TOKEN = 'cf-token'; $env:DIGITALOCEAN_ACCESS_TOKEN = 'do-token'
+    $Hostname = 'headlamp.example.com'; $script:NatVpc = 'v1'; $Tunnel = 'test'
 
     # --- refusals, before anything is installed ---
     Refused 'wrong cluster' 'n' 'Stopped'
@@ -151,6 +135,16 @@ try {
     Same 'firewall writes without a yes' (Calls 'PUT /kubernetes/clusters/c1').Count 0
     Refused 'no Cilium' 'y y' 'Cilium'
     Same 'firewall list' ($script:Firewall -join ' ') '192.0.2.50/32 192.0.2.10/32 192.0.2.77/32'
+
+    # A firewall that is off: offered, and only turned on by a yes.
+    $script:On = $false; $script:Firewall = @(); $script:Calls = @()
+    Refused 'firewall left off' 'y n' 'Cilium'
+    $Yes = $true; Refused 'firewall left off by -Yes' '' 'Cilium'; $Yes = $false
+    $script:NatVpc = 'v9'; Refused 'isolated nodes without a NAT gateway' 'y' 'Cilium'; $script:NatVpc = 'v1'
+    Assert '  and it says why' (($script:Said -join ' ') -like '*would cut them off*')
+    Same '  firewall writes' (Calls 'PUT /kubernetes/clusters/c1').Count 0
+    Refused 'firewall turned on' 'y y' 'Cilium'
+    Same '  now' "$script:On $($script:Firewall -join ' ')" 'True 192.0.2.10/32 192.0.2.77/32'
     $Context = 'viewer'; Throws 'not an admin' { Run 'y' } 'not a cluster admin'; $Context = 'test'
     $crd = @{ apiVersion = 'apiextensions.k8s.io/v1'; kind = 'CustomResourceDefinition'; metadata = @{ name = 'ciliumnetworkpolicies.cilium.io' }
         spec = @{ group = 'cilium.io'; scope = 'Namespaced'; names = @{ kind = 'CiliumNetworkPolicy'; plural = 'ciliumnetworkpolicies'; singular = 'ciliumnetworkpolicy' }
@@ -163,25 +157,38 @@ try {
     $Hostname = 'headlamp.elsewhere.com'; Refused 'foreign zone' 'y' 'no Cloudflare zone'; $Hostname = 'headlamp.example.com'
     $Tunnel = 'taken'; Refused 'shared tunnel' 'y' 'exists already'; $Tunnel = 'test'
     Refused 'final no' 'y n' 'Stopped'
-    Same 'Access applications before the final yes' (Calls 'POST /accounts/acct/access/apps').Count 0
+
+    $null = Invoke-Kube 'create', 'namespace', 'keel'
+    $null = Invoke-Kube 'create', 'deployment', 'other-app', '--image=x', '-n', 'keel'
+    Refused 'other apps in our namespaces' 'y' 'Deployment other-app'
+    $null = Invoke-Kube 'delete', 'deployment/other-app', '-n', 'keel'
 
     # --- installs ---
+    # First what a run of the former .exe left when it stopped: the bundle, applied server-side, and
+    # Keel's password; next to an app of somebody else.
     $script:Controllers = $true
-    $script:Url = 'open'
-    Throws 'Headlamp without a login' { Run 'y y' } 'withdrawn again'
-    Same '  routes left' @((Get-Object tunnelroutes -Namespace $TunnelNs).items).Count 0
-    $script:Url = 'login'
+    $null = Invoke-Kube 'create', 'deployment', 'web', '--image=x', '-n', 'default'
+    $web = (Get-Object deployment web default).metadata.resourceVersion
+    $null = Invoke-Kube 'apply', '--server-side', '--field-manager=headlamp-install', '-f', '-' -InputText (Get-Bundle)
+    Set-Data secret keel keel-auth @{ BASIC_AUTH_USER = 'keel'; BASIC_AUTH_PASSWORD = 'a' * 64 }
+    function Get-Spec { foreach ($w in $Workloads) { $ns, $name = $w -split '/'; (Get-Object deployment $name $ns).spec | ConvertTo-Json -Depth 30 -Compress } }
+    $before = Get-Spec
     $password = (Get-Object secret keel-auth keel).data.BASIC_AUTH_PASSWORD
     Same 'length of the Keel password' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($password))).Length 64
     Run 'y y'
+    Assert 'no Deployment changed, so nothing restarts' ("$(Get-Spec)" -ceq "$before")
+    Same 'Keel password of the first run kept' ((Get-Object secret keel-auth keel).data.BASIC_AUTH_PASSWORD -ceq $password) True
+    Same 'the other app untouched' (Get-Object deployment web default).metadata.resourceVersion $web
     Assert 'installed' ($script:Said[-1] -like '*Done: https://headlamp.example.com*')
-    foreach ($s in 'cf-token', 'access-token', 'do-token') { Assert "$s not printed" (($script:Said -join ' ') -notlike "*$s*") }
-    $post = (Calls 'POST /accounts/acct/access/apps')[0]
-    Same 'token for the login' $post.Token access-token
-    Assert 'who may log in' ($post.Body -like '*"include":`[{"email_domain":{"domain":"example.com"}}`]*' -and $post.Body -like '*"destinations":`[{*')
+    foreach ($s in 'cf-token', 'do-token') { Assert "$s not printed" (($script:Said -join ' ') -notlike "*$s*") }
+    Same 'Cloudflare Access calls' @($script:Calls | Where-Object { $_.Call -like '*/access/*' }).Count 0
     $stored = (Get-Object secret cloudflare-api $TunnelNs).data
     Same 'stored token' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($stored.CLOUDFLARE_API_TOKEN))) cf-token
     Same 'route' (Get-Object tunnelroute headlamp-example-com $TunnelNs).spec.service $HeadlampService
+
+    # The same run once more changes no workload.
+    Run 'y y'
+    Assert 'no Deployment changed, so nothing restarts' ("$(Get-Spec)" -ceq "$before")
 
     # Again, with the tunnel stopped meanwhile: scale, password and settings stay.
     $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=0'

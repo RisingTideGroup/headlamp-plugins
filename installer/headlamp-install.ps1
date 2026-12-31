@@ -1,19 +1,18 @@
 <#
 .SYNOPSIS
 Installs Headlamp with our plugins, the Cloudflare Tunnel and Keel (deploy/install.yaml) on a
-cluster, and publishes Headlamp at a hostname behind a Cloudflare Access login.
+cluster, and publishes Headlamp at a hostname.
 
 .DESCRIPTION
 Asks for whatever is not given. Works in Windows PowerShell 5.1 and PowerShell 7; needs kubectl.
-Tokens are typed at hidden prompts or taken from CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCESS_TOKEN
-and DIGITALOCEAN_ACCESS_TOKEN. See README.md in this folder.
+Tokens are typed at hidden prompts or taken from CLOUDFLARE_API_TOKEN and
+DIGITALOCEAN_ACCESS_TOKEN. See README.md in this folder.
 #>
 [CmdletBinding()]
 param(
     [string]$Kubeconfig,                # default: KUBECONFIG, else .kube\config in your profile
     [string]$Context,                   # default: the kubeconfig's current one
     [string]$Hostname,                  # for Headlamp; "none" installs without publishing it
-    [string]$Allow,                     # who may open it: emails and @domains, comma-separated
     [string]$Tunnel,                    # name of the Cloudflare Tunnel to create
     [string]$Ref = 'main',              # branch, tag or commit whose deploy/install.yaml to install
     [switch]$Yes                        # do not ask for confirmation; needs -Context
@@ -60,9 +59,10 @@ function Read-Secret($Question, $Variable, [switch]$Optional) {
     }
 }
 
+function Read-Yes($Question) { "$(Read-Host "$Question [y/N]")".Trim() -match '^(y|yes)$' }
+
 function Confirm-Step($Question) {
-    if ($Yes) { return }
-    if ("$(Read-Host "$Question [y/N]")".Trim() -notmatch '^(y|yes)$') { throw 'Stopped. Nothing further was changed.' }
+    if (-not $Yes -and -not (Read-Yes $Question)) { throw 'Stopped. Nothing further was changed.' }
 }
 
 function Wait-Until($Seconds, [scriptblock]$Done) {
@@ -216,17 +216,18 @@ function Get-MissingAddress($Allowed, $Addresses) {
 
 function Get-PublicAddress { "$(Invoke-RestMethod 'https://ipv4.icanhazip.com' -TimeoutSec 15 -UseBasicParsing)".Trim() }
 
-# Adds this computer and the cluster's NAT gateway to the control-plane firewall. The cluster is
-# found by its API address, never by name, so a wrong kubeconfig cannot open another cluster.
+# Adds this computer and the cluster's NAT gateway to the control-plane firewall, and offers to turn
+# it on if it is off. The cluster is found by its API address, never by name, so a wrong kubeconfig
+# cannot change another cluster. DigitalOcean itself lets in worker nodes that have a public address.
 function Open-Firewall($Server) {
-    Write-Host "`nIf the cluster has a DigitalOcean control-plane firewall, a DigitalOcean token lets me add your"
-    Write-Host 'address and its NAT gateway. Scopes: kubernetes:read, kubernetes:update, nat_gateway:read. Used once.'
+    Write-Host "`nOn DigitalOcean, a token lets this script add your address and the cluster's NAT gateway to the"
+    Write-Host 'control-plane firewall, and turn it on if it is off. Scopes: kubernetes:read, kubernetes:update, nat_gateway:read. Used once.'
     $token = Read-Secret 'DigitalOcean token, empty to skip' DIGITALOCEAN_ACCESS_TOKEN -Optional
     if (-not $token) { return }
     $address = ([Uri]$Server).Host
     $c = @(Get-DigitalOceanList $token /kubernetes/clusters kubernetes_clusters | Where-Object { $_.endpoint -and ([Uri]$_.endpoint).Host -eq $address })[0]
     if (-not $c) { throw "No DigitalOcean cluster of this token has the API address $address" }
-    if (-not $c.control_plane_firewall.enabled) { Write-Host "$($c.name) has no control-plane firewall turned on; nothing to add."; return }
+    $on = [bool]$c.control_plane_firewall.enabled
 
     # Isolated nodes reach the Kubernetes API through the VPC's NAT gateway.
     $nat = @(Get-DigitalOceanList $token /vpc_nat_gateways vpc_nat_gateways |
@@ -235,20 +236,28 @@ function Open-Firewall($Server) {
     $me = Get-PublicAddress
     $allowed = @($c.control_plane_firewall.allowed_addresses)
     $add = @(Get-MissingAddress $allowed ($nat + $me))
-    Write-Host "$($c.name) ($($c.region)) allows now: $($allowed -join ', ')"
+    if ($on) { Write-Host "$($c.name) ($($c.region)): the firewall is on and allows $($allowed -join ', ')" }
+    else { Write-Host "$($c.name) ($($c.region)): the firewall is OFF, so any address can reach the Kubernetes API (a token is still needed)." }
     Write-Host "  This computer: $me"
     $natText = $nat -join ', '; if (-not $nat) { $natText = "none found in the cluster's VPC" }
     Write-Host "  NAT gateway:   $natText"
-    if (-not $add) { Write-Host 'Already allowed.'; return }
-    Confirm-Step "Add $($add -join ', ') and keep the rest?"
+    if ($on) {
+        if (-not $add) { Write-Host 'Already allowed.'; return }
+        Confirm-Step "Add $($add -join ', ') and keep the rest?"
+    } else {
+        $later = "Left off. Headlamp's DO Firewall page can turn it on later."
+        if ($c.isolated_workers -and -not $nat) { Write-Host "Its nodes are isolated and no NAT gateway was found, so turning it on would cut them off. $later"; return }
+        $only = @($allowed + $add | Where-Object { $_ } | Select-Object -Unique) -join ', '
+        if ($Yes -or -not (Read-Yes "Turn it on, allowing only ${only}?")) { Write-Host $later; return }
+    }
 
     # Every write replaces the whole list, so read it again right before.
     $c = (Invoke-Api $DigitalOceanApi $token GET "/kubernetes/clusters/$($c.id)").kubernetes_cluster
-    if (-not $c.control_plane_firewall.enabled) { throw 'The firewall was turned off meanwhile; nothing was changed.' }
+    if ([bool]$c.control_plane_firewall.enabled -ne $on) { throw 'The firewall was turned on or off meanwhile; nothing was changed.' }
     $list = @(@($c.control_plane_firewall.allowed_addresses) + $add | Where-Object { $_ } | Select-Object -Unique)
     $null = Invoke-Api $DigitalOceanApi $token PUT "/kubernetes/clusters/$($c.id)" @{
         name = $c.name; control_plane_firewall = @{ enabled = $true; allowed_addresses = $list } }
-    Write-Host 'Added. DigitalOcean can take a few minutes to apply it.'
+    Write-Host 'Saved. DigitalOcean can take a few minutes to apply it.'
 }
 
 # --- publishing -------------------------------------------------------------------------------
@@ -257,42 +266,13 @@ function Find-Zone($Name, $Zones) {
     @($Zones | Where-Object { $Name -eq $_.name -or $Name.EndsWith(".$($_.name)") } | Sort-Object { $_.name.Length } -Descending)[0]
 }
 
-# The Access application that already covers every path of the hostname: its own, else a wildcard's.
-function Find-AccessApp($Name, $Apps) {
-    $wild = "*.$(($Name -split '\.', 2)[1])"
-    foreach ($want in $Name, $wild) {
-        foreach ($app in $Apps) {
-            if ($app.type -ne 'self_hosted') { continue }
-            $uris = @($app.domain) + @($app.destinations | Where-Object { $_.type -eq 'public' } | ForEach-Object { $_.uri })
-            if (@($uris | Where-Object { $_ } | ForEach-Object { $_ -replace '/\*?$', '' }) -contains $want) { return $app }
-        }
-    }
-}
-
-# "a@x.com, @y.com" as Access rules: one person; everyone at a domain.
-function ConvertTo-AccessRule($Text) {
-    $domain = '([a-z0-9-]+\.)+[a-z]{2,63}'
-    foreach ($f in @("$Text".ToLower() -split '[,;\s]+' | Where-Object { $_ })) {
-        if ($f -match "^@$domain$") { @{ email_domain = @{ domain = $f.Substring(1) } } }
-        elseif ($f -match "^[^@]+@$domain$") { @{ email = @{ email = $f } } }
-        else { throw "'$f' is neither an email address nor @domain" }
-    }
-}
-
-# What answers at the public URL: 'login' (Cloudflare Access), 'open' (no login) or 'down'.
+# Whether the public URL answers without an error.
 function Test-PublicUrl($Name) {
     $r = $null
     try {
         $q = [Net.WebRequest]::Create("https://$Name/"); $q.AllowAutoRedirect = $false; $q.Timeout = 15000
-        $r = $q.GetResponse()
-        Get-Answer ([int]$r.StatusCode) $r.Headers['Location']
-    } catch { 'down' } finally { if ($r) { $r.Close() } }
-}
-
-function Get-Answer($Status, $Location) {
-    if ($Status -ge 400) { return 'down' }
-    if ($Status -ge 300 -and $Location -match '^https://[a-z0-9.-]+\.cloudflareaccess\.com(/|$)') { return 'login' }
-    'open'
+        $r = $q.GetResponse(); $true
+    } catch { $false } finally { if ($r) { $r.Close() } }
 }
 
 # Everything about the public URL, asked and checked before anything is installed.
@@ -332,40 +312,13 @@ function Get-Publication($DefaultTunnel) {
             throw "$name is already published by TunnelRoute $($r.metadata.name)"
         }
     }
-
-    # The login. Listing the applications also shows whether the token may manage them.
-    $accessToken = $token
-    try { $apps = @(Get-CloudflareList $token "/accounts/$account/access/apps") } catch {
-        if (401, 403 -notcontains $_.Exception.Data['Status']) { throw }
-        Write-Host "`nThat token may not manage Cloudflare Access. A second one is used once and not stored."
-        Write-Host '  Account: Access: Apps and Policies Edit.'
-        $accessToken = Read-Secret 'Cloudflare Access token' CLOUDFLARE_ACCESS_TOKEN
-        $apps = @(Get-CloudflareList $accessToken "/accounts/$account/access/apps")
-    }
-    $app = Find-AccessApp $name $apps
-    $who = $null
-    if (-not $app) {
-        $who = Read-Value 'Who may open it (emails, or @domain for everyone there)' $Allow '' {
-            param($v) try { if (-not @(ConvertTo-AccessRule $v)) { 'Enter at least one' } } catch { "$_" } }
-    }
     @{ Name = $name; Token = $token; Account = $account; AccountName = $zone.account.name; Tunnel = $tunnelName
-        NewTunnel = $newTunnel; Route = $routeName; AccessToken = $accessToken; App = $app; Who = $who }
+        NewTunnel = $newTunnel; Route = $routeName }
 }
 
-# The login first, then the hostname, then a look from outside. If Headlamp answers without a
-# login, the hostname is withdrawn.
+# The tunnel's settings, then the hostname, then a look from outside.
 function Publish-Headlamp($P) {
     $url = "https://$($P.Name)"
-    if (-not $P.App) {
-        Write-Host 'Creating the Cloudflare Access login ...'
-        try {
-            $null = Invoke-Api $CloudflareApi $P.AccessToken POST "/accounts/$($P.Account)/access/apps" @{
-                type = 'self_hosted'; name = "Headlamp $($P.Name)"; domain = $P.Name; session_duration = '24h'
-                destinations = @(@{ type = 'public'; uri = $P.Name })
-                policies = @(@{ name = 'Allowed people'; decision = 'allow'; precedence = 1; include = @(ConvertTo-AccessRule $P.Who) }) }
-        } catch { throw "$_`nHeadlamp is installed but not published. If Zero Trust was never set up on this account, open https://one.dash.cloudflare.com once, then run this again." }
-        Start-Sleep -Seconds 10
-    }
     Set-Data secret $TunnelNs cloudflare-api @{ CLOUDFLARE_API_TOKEN = $P.Token }
     if ($P.NewTunnel) { Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $P.Account; TUNNEL_NAME = $P.Tunnel } }
     $null = Invoke-Kube 'apply', '-f', '-' -InputText (@{
@@ -374,7 +327,7 @@ function Publish-Headlamp($P) {
             spec = @{ hostname = $P.Name; service = $HeadlampService } } | ConvertTo-Json -Depth 5 -Compress)
 
     Write-Host 'Waiting for the tunnel and DNS ...'
-    $s = @{ Why = 'the tunnel manager has not answered yet'; Open = 0 }
+    $s = @{ Why = 'the tunnel manager has not answered yet' }
     $ok = Wait-Until $WaitSeconds {
         $status = (Get-Object tunnelroutes.tunnel.risingtidegroup.github.io $P.Route $TunnelNs).status
         if ($status.state -eq 'Ready') { return $true }
@@ -392,17 +345,7 @@ function Publish-Headlamp($P) {
     if (-not $ok) { throw "$($P.Name) was not published: $($s.Why)" }
 
     Write-Host "Waiting for $url ..."
-    $ok = Wait-Until $WaitSeconds {
-        $answer = Test-PublicUrl $P.Name
-        # A new Access application can take a moment to reach every Cloudflare location.
-        if ($answer -eq 'open') { $s.Open++ }
-        $answer -eq 'login' -or $s.Open -ge 4
-    }
-    if ($s.Open -ge 4) {
-        try { $null = Invoke-Kube 'delete', 'tunnelroutes.tunnel.risingtidegroup.github.io', $P.Route, '-n', $TunnelNs }
-        catch { throw "$url answers WITHOUT a login and could not be withdrawn ($_). Remove it now: kubectl -n $TunnelNs delete tunnelroute $($P.Route)" }
-        throw "$url answered without a login, so it was withdrawn again. Check its Access application in Cloudflare."
-    }
+    $ok = Wait-Until $WaitSeconds { Test-PublicUrl $P.Name }
     if (-not $ok) {
         $why = Get-RolloutProblem 'cloudflare-tunnel/cloudflared'; if (-not $why) { $why = 'running' }
         throw "$url is published but does not answer yet (cloudflared: $why). DNS on this computer can lag; try the URL in a few minutes."
@@ -461,18 +404,16 @@ function Install-Stack {
     $ready = @($nodes | Where-Object { (Get-Condition $_ Ready) -eq 'True' }).Count
     Write-Host "Connected: $ready of $($nodes.Count) nodes ready."
     if (-not $ready) { throw 'No node is ready' }
-    foreach ($w in $Workloads) {
-        $ns, $name = $w -split '/'
-        $d = Get-Object deployment $name $ns
-        if ($d -and $d.metadata.labels.'app.kubernetes.io/part-of' -ne 'headlamp-plugins') { throw "$w exists already and is not from this bundle; nothing was installed" }
+    # The bundle's network policies deny everything else in its namespaces, so nobody else's apps may be there.
+    foreach ($ns in $Workloads | ForEach-Object { ($_ -split '/')[0] } | Select-Object -Unique) {
+        $other = @((Get-Object 'deployments,statefulsets,daemonsets,cronjobs' -Namespace $ns).items | Where-Object { $_.metadata.labels.'app.kubernetes.io/part-of' -ne 'headlamp-plugins' })
+        if ($other) { throw "Namespace $ns already runs $(@($other | ForEach-Object { "$($_.kind) $($_.metadata.name)" }) -join ', '), not from this bundle; nothing was installed" }
     }
 
     $p = Get-Publication $view.clusters[0].name
     Write-Host "`nThis will install Headlamp, the Cloudflare Tunnel and Keel on $script:Context."
     if ($p) {
         Write-Host "  Account: $($p.AccountName)`n  Tunnel:  $($p.Tunnel)`n  URL:     https://$($p.Name)"
-        if ($p.App) { Write-Host "  Login:   Access application '$($p.App.name)' already covers it; its rules stay as they are" }
-        else { Write-Host "  Login:   new Access application, for $($p.Who)" }
     }
     Confirm-Step 'Go ahead?'
 
@@ -494,7 +435,7 @@ function Install-Stack {
     Publish-Headlamp $p
     Write-Host 'Waiting for every workload ...'
     try { Wait-Rollouts $Workloads } catch { throw "https://$($p.Name) is up, but: $_" }
-    Write-Host "`nDone: https://$($p.Name)`nSign in to Cloudflare Access, then to Headlamp with a Kubernetes token."
+    Write-Host "`nDone: https://$($p.Name)`nSign in with a Kubernetes token. The page itself is open to everyone."
 }
 
 # Dot-sourced (by test.ps1), it only defines the functions.

@@ -38,8 +38,8 @@ policies and the Cilium API-server egress.
 4. **Add Tunnel Rule**: subdomain, domain (the zones the token can see), the cluster Service and
    its port. The manager writes the tunnel route and the DNS record, and each rule shows its state:
    Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
-   Route Headlamp itself first (`headlamp / headlamp`, port `4466`) and put that hostname behind
-   a Cloudflare Access policy.
+   Route Headlamp itself first (`headlamp / headlamp`, port `4466`). To put a
+   login in front of it, add a Cloudflare Access application for that hostname.
    Only namespaces labelled `tunnel.risingtidegroup.github.io/exposable=true` can be published
    (the bundle labels `headlamp`). To publish another one, an admin runs once:
    `kubectl label namespace <ns> tunnel.risingtidegroup.github.io/exposable=true`. That also lets
