@@ -83,7 +83,8 @@ if ($live) {
     Assert 'Cloudflare: one that does not' (-not (Resolve-At no-such-name-here.cloudflare.com $ns).Addresses)
     $said = Get-UrlProblem www.cloudflare.com $live.Addresses[0]
     Assert "Cloudflare: an HTTP answer ('$said')" (-not $said -or $said -match '^HTTP \d{3}$')
-    Assert 'Cloudflare: a certificate for another name is refused' ((Get-UrlProblem not-on.example.com $live.Addresses[0]) -notmatch '^(HTTP \d{3})?$')
+    $said = Get-UrlProblem headlamp.invalid $live.Addresses[0]
+    Assert "Cloudflare: no certificate for a name it does not serve ('$said')" ($said -and $said -notmatch '^HTTP')
 } else { Write-Host 'skipped: no way to a Cloudflare nameserver from here' }
 
 # --- a Kubernetes API ---
