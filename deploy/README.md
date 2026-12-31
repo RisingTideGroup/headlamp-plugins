@@ -14,7 +14,7 @@ policies and the Cilium API-server egress.
 
 ## Install
 
-[`headlamp-install`](../installer) does all of this in one run. By hand:
+[`headlamp-install.ps1`](../installer) does all of this in one run. By hand:
 
 1. Check the cluster runs Cilium: `kubectl get crd ciliumnetworkpolicies.cilium.io`.
 2. Apply:
@@ -82,8 +82,8 @@ data field), so re-applying it never resets what was saved.
 | Reconcile interval | Deployment env `RECONCILE_SECONDS` | `30` |
 | Connector replicas | Deployment `cloudflared`, or Start / Stop | `2` |
 
-A re-apply of the bundle does not undo Stop: `kubectl apply` leaves `replicas` alone while the
-manifest's value is unchanged.
+Applying the bundle by hand starts a stopped tunnel again: `kubectl apply` sets `replicas` back to
+2. `headlamp-install.ps1` keeps the current scale.
 
 ## Who may use the page
 

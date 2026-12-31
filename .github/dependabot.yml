@@ -1,4 +1,4 @@
-# Weekly dependency updates: each plugin's and backend's npm tree, the installer's Go modules, the backends' base images,
+# Weekly dependency updates: each plugin's and backend's npm tree, the backends' base images,
 # and the workflow actions.
 version: 2
 updates:
@@ -22,13 +22,6 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
-  - package-ecosystem: gomod
-    directory: /
-    schedule:
-      interval: weekly
-    groups:
-      go:
-        patterns: ["*"]
   - package-ecosystem: docker
     directories:
       - /backends/*

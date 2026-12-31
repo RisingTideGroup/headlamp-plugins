@@ -2,7 +2,7 @@
 # backends/ (e.g. cloudflare-tunnel-manager): install, audit, typecheck, test, image build, start
 # check, Trivy; published as ghcr.io/<owner>/<backend>:<main|sha-…> on main. deploy/: the
 # rendered install.yaml must match its sources, pass the Kubernetes schemas and the CRD checks.
-# installer/: vet, tests, govulncheck, binaries; on main, a GitHub release of them.
+# installer/: tested in Windows PowerShell 5.1 and PowerShell 7.
 # Headlamp (headlamp.env): its backend tests run on the exact commit being built.
 # Then both images are built, the Headlamp image is started and must list every plugin,
 # and both are Trivy-scanned (MEDIUM or higher fails). Only on main (or by hand), after
@@ -119,76 +119,30 @@ jobs:
           print('CRD ok')
           PY
 
-  # headlamp-install (installer/) carries deploy/install.yaml. Tested against a real kube-apiserver,
-  # with stand-ins for Cloudflare and DigitalOcean; the binaries are kept with the run.
+  # installer/headlamp-install.ps1, whole runs against a real kube-apiserver with stand-ins for
+  # Cloudflare and DigitalOcean, in the PowerShell every Windows has (5.1) and in PowerShell 7.
   installer:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     env:
       ENVTEST_VERSION: v1.36.2
-      ENVTEST_SHA512: ea743186c8a799f5cf8faf16969f86189d003cb7d130e0ac4b58789f1e5748dcf30ebe91c837a10d5ac415383da3e10b9e64d65785c938c23e739781cfb76f08
-      GOVULNCHECK_VERSION: v1.11.0
-      CGO_ENABLED: "0"
+      ENVTEST_SHA512: 606009571a5b039e6dddd3433baffebef26fd9c5999160ab1fe94ee5ae0b9a7632fad4a56949427497ce080f80fc95f46e76f16aba96b0123c12e4bb7f6ee12a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27"
-          check-latest: true
-          cache: false
-      - name: vet, test, govulncheck
+      - name: Get kube-apiserver, etcd and kubectl (pinned by checksum)
+        shell: pwsh
         run: |
-          curl -sSfLo "$RUNNER_TEMP/envtest.tgz" "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-${ENVTEST_VERSION}/envtest-${ENVTEST_VERSION}-linux-amd64.tar.gz"
-          echo "${ENVTEST_SHA512}  $RUNNER_TEMP/envtest.tgz" | sha512sum -c -
-          tar -xzf "$RUNNER_TEMP/envtest.tgz" -C "$RUNNER_TEMP"
-          export KUBEBUILDER_ASSETS="$RUNNER_TEMP/controller-tools/envtest"
-          go mod tidy -diff
-          go vet ./installer ./deploy
-          go test ./installer
-          go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./installer
-      - name: Build
-        run: |
-          mkdir out
-          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-            ext=""; [ "${t%/*}" = windows ] && ext=.exe
-            GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags="-s -w" -o "out/headlamp-install-${t%/*}-${t#*/}$ext" ./installer
-          done
-          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: headlamp-install
-          path: out
-          retention-days: 90
-
-  # A GitHub release with the installer, when it or the bundle it carries changed since the last
-  # one. https://github.com/<repo>/releases/latest always has the newest. Runs none of our code.
-  installer-publish:
-    needs: [installer, manifests]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: headlamp-install
-          path: ${{ runner.temp }}/out
-      - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          last=$(git tag -l 'installer-*' --merged HEAD --sort=-creatordate | head -1)
-          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- installer deploy/install.yaml deploy/embed.go go.mod go.sum; then
-            echo "Nothing changed since $last"; exit 0
-          fi
-          gh release create "installer-$(date -u +%Y%m%d)-${GITHUB_SHA::7}" "$RUNNER_TEMP"/out/* \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --title "Headlamp installer $(date -u +%F)" \
-            --notes "Installs Headlamp with our plugins, the Cloudflare Tunnel and Keel on a cluster. How to use it: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/installer"
+          $tgz = "$env:RUNNER_TEMP\envtest.tgz"
+          Invoke-WebRequest "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-$env:ENVTEST_VERSION/envtest-$env:ENVTEST_VERSION-windows-amd64.tar.gz" -OutFile $tgz
+          if ((Get-FileHash $tgz -Algorithm SHA512).Hash -ne $env:ENVTEST_SHA512) { throw 'checksum mismatch' }
+          tar -xzf $tgz -C $env:RUNNER_TEMP
+      - name: Windows PowerShell 5.1
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File installer\test.ps1 -Assets "%RUNNER_TEMP%\controller-tools\envtest"
+      - name: PowerShell 7
+        shell: cmd
+        run: pwsh -NoProfile -File installer\test.ps1 -Assets "%RUNNER_TEMP%\controller-tools\envtest"
 
   backend:
     needs: discover
