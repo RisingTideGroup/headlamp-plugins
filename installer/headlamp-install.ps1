@@ -279,13 +279,68 @@ function Find-Zone($Name, $Zones) {
     @($Zones | Where-Object { $Name -eq $_.name -or $Name.EndsWith(".$($_.name)") } | Sort-Object { $_.name.Length } -Descending)[0]
 }
 
-# Whether the public URL answers without an error.
-function Test-PublicUrl($Name) {
-    $r = $null
+# The IPv4 addresses a nameserver itself has for a name, asked over UDP. Never the computer's own DNS:
+# asked too early, that remembers "no such name", for 30 minutes on a Cloudflare zone. Nothing if
+# there is no answer or it does not come from the nameserver (a network that intercepts DNS).
+function Resolve-At($Name, $Server, $Port = 53) {
+    $udp = New-Object Net.Sockets.UdpClient
     try {
-        $q = [Net.WebRequest]::Create("https://$Name/"); $q.AllowAutoRedirect = $false; $q.Timeout = 15000
-        $r = $q.GetResponse(); $true
-    } catch { $false } finally { if ($r) { $r.Close() } }
+        $udp.Client.ReceiveTimeout = 3000; $udp.Connect($Server, $Port)
+        $id = [byte[]]((Get-Random -Maximum 256), (Get-Random -Maximum 256))
+        $q = $id + [byte[]](0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+        foreach ($label in $Name -split '\.') { $q += [byte]$label.Length; $q += [Text.Encoding]::ASCII.GetBytes($label) }
+        $q = [byte[]]($q + [byte[]](0, 0, 1, 0, 1)) # end of name, type A, class IN
+        $null = $udp.Send($q, $q.Length)
+        $from = New-Object Net.IPEndPoint ([Net.IPAddress]::Any), 0
+        $a = $udp.Receive([ref]$from)
+        if ($a[0] -ne $id[0] -or $a[1] -ne $id[1] -or -not ($a[2] -band 4)) { return } # 4: authoritative
+        $found = @(); $at = $q.Length
+        for ($n = $a[6] * 256 + $a[7]; $n -gt 0; $n--) {
+            while ($a[$at] -and $a[$at] -lt 192) { $at += $a[$at] + 1 }
+            if ($a[$at]) { $at += 2 } else { $at++ }
+            $size = $a[$at + 8] * 256 + $a[$at + 9]
+            if ($a[$at + 1] -eq 1 -and $size -eq 4) { $found += $a[($at + 10)..($at + 13)] -join '.' }
+            $at += 10 + $size
+        }
+        @{ Addresses = $found }
+    } catch { $null = $_ } finally { $udp.Close() }
+}
+
+# What is wrong with https://<name>/ at this address, or nothing if it answers. The name goes into
+# the TLS handshake and the request, so no DNS is involved.
+function Get-UrlProblem($Name, $Address, $Port = 443) {
+    $tcp = New-Object Net.Sockets.TcpClient; $tls = $null
+    try {
+        if (-not $tcp.ConnectAsync($Address, $Port).Wait(10000)) { return "no connection to Cloudflare ($Address)" }
+        $tcp.ReceiveTimeout = 15000
+        $tls = New-Object Net.Security.SslStream $tcp.GetStream()
+        $tls.AuthenticateAsClient($Name, $null, [Security.Authentication.SslProtocols]::Tls12, $false)
+        $get = [Text.Encoding]::ASCII.GetBytes("GET / HTTP/1.1`r`nHost: $Name`r`nUser-Agent: headlamp-install`r`nConnection: close`r`n`r`n")
+        $tls.Write($get, 0, $get.Length)
+        $line = "$((New-Object IO.StreamReader $tls).ReadLine())"
+        if ($line -notmatch '^HTTP/\S+ (\d{3})') { return 'no HTTP answer' }
+        if ([int]$Matches[1] -ge 400) { "HTTP $($Matches[1])" }
+    } catch { $_.Exception.GetBaseException().Message } finally { if ($tls) { $tls.Dispose() }; $tcp.Close() }
+}
+
+# Waits until the zone's own nameservers have the name and Cloudflare answers for it.
+# Returns whether it could look at all.
+function Wait-Url($P) {
+    $servers = @($P.NameServers | ForEach-Object { try { @([Net.Dns]::GetHostAddresses($_) | Where-Object { $_.AddressFamily -eq 'InterNetwork' })[0].IPAddressToString } catch { $null = $_ } })
+    # The zone's own name exists already, so asking for it does no harm on a network that intercepts DNS.
+    if (-not $servers -or @($servers | Where-Object { -not (Resolve-At $P.Zone $_) })) { return $false }
+    $s = @{ Why = '' }
+    $ok = Wait-Until $WaitSeconds {
+        $s.Why = "DNS: Cloudflare's nameservers do not have it yet"
+        foreach ($server in $servers) { $ip = @((Resolve-At $P.Name $server).Addresses)[0]; if (-not $ip) { return $false } }
+        $s.Why = Get-UrlProblem $P.Name $ip
+        -not $s.Why
+    }
+    if (-not $ok) {
+        $why = Get-RolloutProblem 'cloudflare-tunnel/cloudflared'; if (-not $why) { $why = 'running' }
+        throw "https://$($P.Name) is published but does not answer yet. Last answer: $($s.Why). cloudflared: $why. Run this again to check again."
+    }
+    $true
 }
 
 # Everything about the public URL, asked and checked before anything is installed.
@@ -326,7 +381,7 @@ function Get-Publication($DefaultTunnel) {
         }
     }
     @{ Name = $name; Token = $token; Account = $account; AccountName = $zone.account.name; Tunnel = $tunnelName
-        NewTunnel = $newTunnel; Route = $routeName }
+        NewTunnel = $newTunnel; Route = $routeName; Zone = $zone.name; NameServers = @($zone.name_servers) }
 }
 
 # The tunnel's settings, then the hostname, then a look from outside.
@@ -358,10 +413,8 @@ function Publish-Headlamp($P) {
     if (-not $ok) { throw "$($P.Name) was not published: $($s.Why)" }
 
     Write-Host "Waiting for $url ..."
-    $ok = Wait-Until $WaitSeconds { Test-PublicUrl $P.Name }
-    if (-not $ok) {
-        $why = Get-RolloutProblem 'cloudflare-tunnel/cloudflared'; if (-not $why) { $why = 'running' }
-        throw "$url is published but does not answer yet (cloudflared: $why). DNS on this computer can lag; try the URL in a few minutes."
+    if (-not (Wait-Url $P)) {
+        Write-Host "This network does not let me ask Cloudflare's nameservers, so $url was not checked. Give it a minute before you open it."
     }
 }
 
@@ -449,7 +502,7 @@ function Install-Stack {
     }
     Publish-Headlamp $p
     Write-Host 'Waiting for every workload ...'
-    try { Wait-Rollouts $Workloads } catch { throw "https://$($p.Name) is up, but: $_" }
+    try { Wait-Rollouts $Workloads } catch { throw "https://$($p.Name) is published, but: $_" }
     Write-Host "`nDone: https://$($p.Name)`nSign in with a Kubernetes token. The page itself is open to everyone."
 }
 

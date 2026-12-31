@@ -51,6 +51,42 @@ $seen = (Receive-Job $job -Wait) -join "`n"
 Assert 'token and body sent' ($seen -match 'Authorization: Bearer my-token' -and $seen -like '*{"a":`[{"b":1}`]}*')
 Remove-Job $job
 
+# DNS over UDP, against a nameserver that knows h.example.com, and one that is a mere resolver (not authoritative).
+$dns = Get-Port
+$job = Start-Job -ArgumentList $dns {
+    param($port)
+    $u = New-Object Net.Sockets.UdpClient $port
+    for ($i = 0; $i -lt 3; $i++) {
+        $from = New-Object Net.IPEndPoint ([Net.IPAddress]::Any), 0; $q = $u.Receive([ref]$from)
+        $flags = @(0x84, 0), @(0x84, 3), @(0x81, 0x80); $count = 2, 0, 2
+        $a = $q[0..1] + $flags[$i] + @(0, 1, 0, $count[$i], 0, 0, 0, 0) + $q[12..($q.Length - 1)]
+        # an alias (CNAME, name spelled out), then the address (name as a pointer)
+        if ($count[$i]) { $a += @(1, 104, 0, 0, 5, 0, 1, 0, 0, 1, 44, 0, 2, 0xC0, 12) + @(0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 200) }
+        $null = $u.Send([byte[]]$a, $a.Length, $from)
+    }
+}
+for ($i = 0; $i -lt 40 -and $job.State -ne 'Running'; $i++) { Start-Sleep -Milliseconds 250 }
+Start-Sleep 2
+Same 'address from the nameserver' ((Resolve-At h.example.com 127.0.0.1 $dns).Addresses -join ' ') 192.0.2.200
+$none = Resolve-At new.example.com 127.0.0.1 $dns
+Assert 'a name it does not have yet' ($none -and -not $none.Addresses)
+Assert 'an answer from anybody else does not count' (-not (Resolve-At h.example.com 127.0.0.1 $dns))
+$null = Wait-Job $job; Remove-Job $job
+Assert 'no answer' (-not (Resolve-At h.example.com 127.0.0.1 $dns))
+Assert 'nobody at the address' (Get-UrlProblem h.example.com 127.0.0.1 $dns)
+
+# The same against Cloudflare itself, where the network allows it (GitHub's runners do).
+$ns = try { @([Net.Dns]::GetHostAddresses('ns3.cloudflare.com') | Where-Object { $_.AddressFamily -eq 'InterNetwork' })[0].IPAddressToString } catch { $null }
+$live = $null; if ($ns) { $live = Resolve-At www.cloudflare.com $ns }
+if ($live) {
+    Assert 'Cloudflare: a name that exists' ($live.Addresses[0] -match '^\d+(\.\d+){3}$')
+    Assert 'Cloudflare: one that does not' (-not (Resolve-At no-such-name-here.cloudflare.com $ns).Addresses)
+    $said = Get-UrlProblem www.cloudflare.com $live.Addresses[0]
+    Assert "Cloudflare: an HTTP answer ('$said')" (-not $said -or $said -match '^HTTP \d{3}$')
+    $said = Get-UrlProblem headlamp.invalid $live.Addresses[0]
+    Assert "Cloudflare: no certificate for a name it does not serve ('$said')" ($said -and $said -notmatch '^HTTP')
+} else { Write-Host 'skipped: no way to a Cloudflare nameserver from here' }
+
 # --- a Kubernetes API ---
 $dir = Join-Path ([IO.Path]::GetTempPath()) "headlamp-install-$([Guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory $dir
@@ -92,7 +128,15 @@ try {
         $a, $script:Answers = $script:Answers; $script:Said += "$Prompt $a"; $a
     }
     function Get-PublicAddress { '192.0.2.77' }
-    function Test-PublicUrl { $true }
+    $script:Asked = @(); $script:Lag = 0; $script:Problems = @(); $script:Intercepted = $false
+    function Resolve-At($Name, $Server) {
+        $script:Asked += $Name
+        if ($script:Intercepted) { return }
+        if ($Name -ne $Hostname) { return @{ Addresses = @() } }
+        if ($script:Lag-- -gt 0) { return @{ Addresses = @() } }
+        @{ Addresses = @('192.0.2.200') }
+    }
+    function Get-UrlProblem($Name, $Address) { if ($script:Problems) { $why, $script:Problems = $script:Problems; $why } }
     function Set-Status($Kind, $Namespace, $Name, $Status) {
         [IO.File]::WriteAllText("$dir/patch", (@{ status = $Status } | ConvertTo-Json -Depth 5))
         $a = 'patch', $Kind, $Name, '--subresource=status', '--type=merge', '--patch-file', "$dir/patch"; if ($Namespace) { $a += '-n', $Namespace }
@@ -116,7 +160,7 @@ try {
             'GET /kubernetes/clusters/c1' { @{ kubernetes_cluster = $me } }
             'PUT /kubernetes/clusters/c1' { $script:Firewall = $Body.control_plane_firewall.allowed_addresses; $script:On = $Body.control_plane_firewall.enabled; @{} }
             'GET /vpc_nat_gateways*' { @{ vpc_nat_gateways = @((& $gw $script:NatVpc 192.0.2.10), (& $gw v2 192.0.2.99)) } }
-            'GET /zones*' { @{ result = @(@{ name = 'example.com'; account = @{ id = 'acct'; name = 'Acme' } }) } }
+            'GET /zones*' { @{ result = @(@{ name = 'example.com'; name_servers = @('127.0.0.1', '127.0.0.1'); account = @{ id = 'acct'; name = 'Acme' } }) } }
             'GET /accounts/acct/cfd_tunnel*name=taken*' { @{ result = @(@{ name = 'taken' }) } }
             'GET /accounts/acct/cfd_tunnel*' { @{ result = @() } }
             default { throw "no such call: $_" }
@@ -199,9 +243,18 @@ try {
     Same 'stored token' ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($stored.CLOUDFLARE_API_TOKEN))) cf-token
     Same 'route' (Get-Object tunnelroute headlamp-example-com $TunnelNs).spec.service $HeadlampService
 
-    # The same run once more changes no workload.
+    # The same run once more changes no workload. DNS and the tunnel take a moment this time.
+    $script:Lag = 2; $script:Problems = @('HTTP 530')
     Run 'y y'
+    Assert 'waited for DNS and the tunnel' ($script:Lag -lt 0 -and -not $script:Problems)
     Assert 'no Deployment changed, so nothing restarts' ("$(Get-Spec)" -ceq "$before")
+
+    $script:Intercepted = $true; $script:Asked = @(); Run 'y y'; $script:Intercepted = $false
+    Same 'on a network that intercepts DNS, the hostname is never asked for' (@($script:Asked | Select-Object -Unique) -join ' ') example.com
+    Assert '  and it says so' (($script:Said -join ' ') -like '*was not checked*')
+    $keep = $WaitSeconds; $WaitSeconds = 0; $script:Problems = @('HTTP 530')
+    Throws 'the reason is shown' { Run 'y y' } 'Last answer: HTTP 530. cloudflared: running'
+    $WaitSeconds = $keep
 
     # Again, with the tunnel stopped meanwhile: scale, password and settings stay.
     $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=0'
