@@ -81,8 +81,13 @@ function Wait-Until($Seconds, [scriptblock]$Done) {
 function Invoke-Kube([string[]]$Arguments, [string]$InputText, [switch]$AllowMissing) {
     $ErrorActionPreference = 'Continue' # 5.1 turns a program's stderr into an exception otherwise
     $all = @('--kubeconfig', $script:Kubeconfig, '--context', $script:Context) + $Arguments
-    if ($InputText) { $out = $InputText | & kubectl $all 2>&1 } else { $out = & kubectl $all 2>&1 }
-    $code = $LASTEXITCODE
+    if ($InputText) {
+        # In a UTF-8 console, 5.1 starts a program's stdin with a byte order mark, which kubectl
+        # does not accept, unless the console's encoding is one without the mark.
+        $console = $null; try { $console = [Console]::InputEncoding; [Console]::InputEncoding = $OutputEncoding } catch { $null = $_ }
+        try { $out = $InputText | & kubectl $all 2>&1; $code = $LASTEXITCODE }
+        finally { if ($console) { try { [Console]::InputEncoding = $console } catch { $null = $_ } } }
+    } else { $out = & kubectl $all 2>&1; $code = $LASTEXITCODE }
     $err = @($out | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n"
     $text = @($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     if ($code -ne 0) {
