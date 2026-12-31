@@ -6,6 +6,7 @@ Rising Tide's [Headlamp](https://headlamp.dev) plugins, and the Headlamp image b
 |---|---|
 | [`cloudflare-tunnel`](plugins/cloudflare-tunnel) | Sidebar → **Cloudflare Tunnel**: the cluster's tunnel (start, stop, scale the `cloudflared` connector) and its `TunnelRoute`s (list with state, add, delete). Needs the [`cloudflare-tunnel-manager`](backends/cloudflare-tunnel-manager) backend (installed by [`deploy/`](deploy)). |
 | [`do-firewall`](plugins/do-firewall) | Sidebar → **DO Firewall** (in a cluster and on the home screen): the DigitalOcean Kubernetes control-plane firewall allowlist, which DO's control panel does not show. Labels per address, NAT gateway locked, public-IPv4 validation, review before save. Needs each person's own DigitalOcean token. |
+| [`keel`](plugins/keel) | Sidebar → **Auto-updates (Keel)**: Keel's state and recent errors, and automatic image updates per app (on/off, interval, access, history). Needs [our Keel](https://github.com/RisingTideGroup/keel-image) in namespace `keel`; no backend. |
 
 | Backend | What it does |
 |---|---|
