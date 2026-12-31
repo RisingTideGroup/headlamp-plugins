@@ -1,0 +1,108 @@
+# Keel: restarts a Deployment when the image tag it runs is pushed again. Our build
+# (RisingTideGroup/keel-image: unused features removed, scanned, published by version and digest).
+#
+# Out of the box Keel only READS workloads. It may update a Deployment, or read a pull secret,
+# only where a Role in that app's namespace names them for ServiceAccount keel/keel.
+# An app opts in with annotations on its Deployment:
+#   keel.sh/policy: force, keel.sh/matchTag: "true", keel.sh/trigger: poll,
+#   keel.sh/pollSchedule: "@every 5m"
+#
+# Every webhook asks for the user and password in Secret keel-auth. The bundle ships that Secret
+# EMPTY (no data field), so re-applying it never resets the password. Until it is filled in, the
+# pod waits in CreateContainerConfigError, so Keel never runs with open webhooks. rtg-install
+# generates it; by hand:
+#   kubectl -n keel patch secret keel-auth \
+#     -p '{"stringData":{"BASIC_AUTH_USER":"keel","BASIC_AUTH_PASSWORD":"<long random>"}}'
+#
+# Polling needs no inbound access. To take webhooks through the tunnel as well, label the
+# namespace tunnel.risingtidegroup.github.io/exposable=true and add a TunnelRoute to
+# http://keel.keel.svc.cluster.local:9300 with path ^/v1/webhooks/
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: keel, namespace: keel }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: keel-read-workloads }
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, daemonsets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: keel-read-workloads }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: keel-read-workloads }
+subjects:
+  - { kind: ServiceAccount, name: keel, namespace: keel }
+---
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: keel-auth
+  namespace: keel
+  labels: { app.kubernetes.io/part-of: headlamp-plugins }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keel
+  namespace: keel
+  labels: { app.kubernetes.io/name: keel, app.kubernetes.io/part-of: headlamp-plugins }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app.kubernetes.io/name: keel } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: keel, app.kubernetes.io/part-of: headlamp-plugins }
+    spec:
+      serviceAccountName: keel
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 666
+        runAsGroup: 666
+        fsGroup: 666
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: keel
+          image: ghcr.io/risingtidegroup/keel-image:0.22.4-rtg.1
+          env:
+            - { name: AUTHENTICATED_WEBHOOKS, value: "true" }
+            - name: BASIC_AUTH_USER
+              valueFrom: { secretKeyRef: { name: keel-auth, key: BASIC_AUTH_USER } }
+            - name: BASIC_AUTH_PASSWORD
+              valueFrom: { secretKeyRef: { name: keel-auth, key: BASIC_AUTH_PASSWORD } }
+          ports: [{ name: http, containerPort: 9300 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 30
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: data, emptyDir: { sizeLimit: 256Mi } }
+        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keel, namespace: keel }
+spec:
+  selector: { app.kubernetes.io/name: keel }
+  ports: [{ name: http, port: 9300, targetPort: http }]

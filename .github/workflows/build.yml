@@ -2,6 +2,7 @@
 # backends/ (e.g. cloudflare-tunnel-manager): install, audit, typecheck, test, image build, start
 # check, Trivy; published as ghcr.io/<owner>/<backend>:<main|sha-…> on main. deploy/: the
 # rendered install.yaml must match its sources, pass the Kubernetes schemas and the CRD checks.
+# installer/: vet, tests, govulncheck, binaries kept with the run.
 # Headlamp (headlamp.env): its backend tests run on the exact commit being built.
 # Then both images are built, the Headlamp image is started and must list every plugin,
 # and both are Trivy-scanned (MEDIUM or higher fails). Only on main (or by hand), after
@@ -117,6 +118,48 @@ jobs:
           assert not svc.match('http://evil.example.com:80') and not svc.match('http://169.254.169.254:80')
           print('CRD ok')
           PY
+
+  # rtg-install (installer/) carries deploy/install.yaml. Tested against a real kube-apiserver,
+  # with stand-ins for Cloudflare and DigitalOcean; the binaries are kept with the run.
+  installer:
+    runs-on: ubuntu-latest
+    env:
+      ENVTEST_VERSION: v1.36.2
+      ENVTEST_SHA512: ea743186c8a799f5cf8faf16969f86189d003cb7d130e0ac4b58789f1e5748dcf30ebe91c837a10d5ac415383da3e10b9e64d65785c938c23e739781cfb76f08
+      GOVULNCHECK_VERSION: v1.11.0
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+      - name: vet, test, govulncheck
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/envtest.tgz" "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-${ENVTEST_VERSION}/envtest-${ENVTEST_VERSION}-linux-amd64.tar.gz"
+          echo "${ENVTEST_SHA512}  $RUNNER_TEMP/envtest.tgz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/envtest.tgz" -C "$RUNNER_TEMP"
+          export KUBEBUILDER_ASSETS="$RUNNER_TEMP/controller-tools/envtest"
+          go mod tidy -diff
+          go vet ./installer ./deploy
+          go test ./installer
+          go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./installer
+      - name: Build
+        run: |
+          mkdir out
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            ext=""; [ "${t%/*}" = windows ] && ext=.exe
+            GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags="-s -w" -o "out/rtg-install-${t%/*}-${t#*/}$ext" ./installer
+          done
+          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rtg-install
+          path: out
+          retention-days: 90
 
   backend:
     needs: discover

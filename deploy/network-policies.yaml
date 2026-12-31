@@ -1,4 +1,4 @@
-# Default-deny in both namespaces, then one allow per edge. "The internet" means 0.0.0.0/0
+# Default-deny in every namespace, then one allow per edge. "The internet" means 0.0.0.0/0
 # MINUS every private range, so it never reaches another pod, the nodes or cloud metadata.
 #
 #   cloudflared               -> internet (Cloudflare edge), headlamp:4466, any pod in a
@@ -6,6 +6,8 @@
 #   cloudflare-tunnel-manager -> internet :443 (Cloudflare API; cloudflare-tunnel-manager.yaml),
 #                                the API server (apiserver-egress.yaml)
 #   headlamp                  <- cloudflared; -> the API server (apiserver-egress.yaml)
+#   keel                      <- cloudflared (only useful once keel is labelled exposable);
+#                                -> internet :443 (registries), the API server (apiserver-egress.yaml)
 #   everyone                  -> kube-dns :53
 # Publishing another namespace: label it exposable. cloudflared may then reach it, and the
 # manager accepts routes into it. If that namespace has its own default-deny, it also needs an
@@ -77,3 +79,47 @@ spec:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: cloudflare-tunnel } }
           podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
       ports: [{ protocol: TCP, port: 4466 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: keel }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-dns, namespace: keel }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: keel-egress, namespace: keel }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: keel } }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+      ports: [{ protocol: TCP, port: 443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ingress-from-cloudflared, namespace: keel }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: keel } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: cloudflare-tunnel } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
+      ports: [{ protocol: TCP, port: 9300 }]

@@ -1,5 +1,5 @@
 # Headlamp (our image, plugins baked in) + the cluster's Cloudflare Tunnel (cloudflared and
-# cloudflare-tunnel-manager), in one apply:
+# cloudflare-tunnel-manager) + Keel, in one apply:
 #   kubectl apply -k https://github.com/RisingTideGroup/headlamp-plugins//deploy?ref=main
 # or the rendered single file:
 #   kubectl apply -f https://raw.githubusercontent.com/RisingTideGroup/headlamp-plugins/main/deploy/install.yaml
@@ -13,3 +13,4 @@ resources:
   - cloudflared.yaml
   - cloudflare-tunnel-manager.yaml
   - headlamp.yaml
+  - keel.yaml
