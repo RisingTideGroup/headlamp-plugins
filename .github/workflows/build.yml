@@ -2,6 +2,7 @@
 # backends/ (e.g. cloudflare-tunnel-manager): install, audit, typecheck, test, image build, start
 # check, Trivy; published as ghcr.io/<owner>/<backend>:<main|sha-…> on main. deploy/: the
 # rendered install.yaml must match its sources, pass the Kubernetes schemas and the CRD checks.
+# installer/: tested in Windows PowerShell 5.1 and PowerShell 7.
 # Headlamp (headlamp.env): its backend tests run on the exact commit being built.
 # Then both images are built, the Headlamp image is started and must list every plugin,
 # and both are Trivy-scanned (MEDIUM or higher fails). Only on main (or by hand), after
@@ -117,6 +118,31 @@ jobs:
           assert not svc.match('http://evil.example.com:80') and not svc.match('http://169.254.169.254:80')
           print('CRD ok')
           PY
+
+  # installer/headlamp-install.ps1, whole runs against a real kube-apiserver with stand-ins for
+  # Cloudflare and DigitalOcean, in the PowerShell every Windows has (5.1) and in PowerShell 7.
+  installer:
+    runs-on: windows-latest
+    env:
+      ENVTEST_VERSION: v1.36.2
+      ENVTEST_SHA512: 606009571a5b039e6dddd3433baffebef26fd9c5999160ab1fe94ee5ae0b9a7632fad4a56949427497ce080f80fc95f46e76f16aba96b0123c12e4bb7f6ee12a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get kube-apiserver, etcd and kubectl (pinned by checksum)
+        shell: pwsh
+        run: |
+          $tgz = "$env:RUNNER_TEMP\envtest.tgz"
+          Invoke-WebRequest "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-$env:ENVTEST_VERSION/envtest-$env:ENVTEST_VERSION-windows-amd64.tar.gz" -OutFile $tgz
+          if ((Get-FileHash $tgz -Algorithm SHA512).Hash -ne $env:ENVTEST_SHA512) { throw 'checksum mismatch' }
+          tar -xzf $tgz -C $env:RUNNER_TEMP
+      - name: Windows PowerShell 5.1
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy RemoteSigned -File installer\test.ps1 -Assets "%RUNNER_TEMP%\controller-tools\envtest"
+      - name: PowerShell 7
+        shell: cmd
+        run: pwsh -NoProfile -File installer\test.ps1 -Assets "%RUNNER_TEMP%\controller-tools\envtest"
 
   backend:
     needs: discover

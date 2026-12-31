@@ -1,4 +1,4 @@
-# Egress to the Kubernetes API server for Headlamp and cloudflare-tunnel-manager. A plain
+# Egress to the Kubernetes API server for Headlamp, cloudflare-tunnel-manager and Keel. A plain
 # NetworkPolicy cannot name the API server reliably, so this uses Cilium's kube-apiserver
 # entity. Needs Cilium (DOKS runs it): kubectl get crd ciliumnetworkpolicies.cilium.io
 apiVersion: cilium.io/v2
@@ -34,3 +34,12 @@ spec:
     - fromEndpoints:
         - matchLabels: { k8s:io.kubernetes.pod.namespace: kube-system, k8s-app: konnectivity-agent }
       toPorts: [{ ports: [{ port: "8080", protocol: TCP }] }]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: { name: keel-to-apiserver, namespace: keel }
+spec:
+  endpointSelector: { matchLabels: { app.kubernetes.io/name: keel } }
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts: [{ ports: [{ port: "443", protocol: TCP }, { port: "6443", protocol: TCP }] }]

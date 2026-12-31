@@ -1,8 +1,9 @@
-# The two namespaces this bundle uses. The Cloudflare Tunnel plugin looks for the manager,
+# The namespaces this bundle uses. The Cloudflare Tunnel plugin looks for the manager,
 # its ConfigMap, cloudflared and the TunnelRoutes in cloudflare-tunnel.
 #   cloudflare-tunnel   cloudflared (the tunnel connector) and cloudflare-tunnel-manager
 #   headlamp            Headlamp
-# Both enforce the `restricted` Pod Security Standard and start default-deny.
+#   keel                Keel
+# All enforce the `restricted` Pod Security Standard and start default-deny.
 # headlamp is labelled exposable: the tunnel may route to it (cloudflare-tunnel-manager.yaml).
 apiVersion: v1
 kind: Namespace
@@ -18,5 +19,13 @@ metadata:
   name: headlamp
   labels:
     tunnel.risingtidegroup.github.io/exposable: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: keel
+  labels:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest

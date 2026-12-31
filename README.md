@@ -14,14 +14,19 @@ Rising Tide's [Headlamp](https://headlamp.dev) plugins, and the Headlamp image b
 
 ## Deploy
 
-[`deploy/`](deploy) installs Headlamp (this repo's image, every plugin included) and the
-cluster's Cloudflare Tunnel (`cloudflared` + `cloudflare-tunnel-manager`) in one apply:
+[`headlamp-install.ps1`](installer) sets up a new cluster in one run: it asks for the kubeconfig, a
+Cloudflare API token and a hostname, installs everything below, and publishes Headlamp at that
+hostname.
+
+By hand, [`deploy/`](deploy) installs Headlamp (this repo's image, every plugin included), the
+cluster's Cloudflare Tunnel (`cloudflared` + `cloudflare-tunnel-manager`) and
+[Keel](https://github.com/RisingTideGroup/keel-image) in one apply:
 
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/RisingTideGroup/headlamp-plugins/main/deploy/install.yaml
 ```
 
-Then create the `cloudflare-api` Secret and a route for Headlamp. See [deploy/README.md](deploy/README.md).
+Then create the `cloudflare-api` Secret, Keel's password and a route for Headlamp. See [deploy/README.md](deploy/README.md).
 
 ## Images
 

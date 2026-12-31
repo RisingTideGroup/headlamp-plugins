@@ -1,4 +1,4 @@
-# deploy — Headlamp + Cloudflare Tunnel in one apply
+# deploy — Headlamp + Cloudflare Tunnel + Keel in one apply
 
 One bundle, built only from public images:
 
@@ -7,11 +7,14 @@ One bundle, built only from public images:
 | Headlamp, with every plugin in this repo (Cloudflare Tunnel, DigitalOcean, …) | `headlamp` | `ghcr.io/risingtidegroup/headlamp:rtg-main` (this repo) |
 | `cloudflare-tunnel-manager`: creates or adopts the cluster's ONE tunnel, writes its token, keeps routes and DNS in step with `TunnelRoute` objects | `cloudflare-tunnel` | `ghcr.io/risingtidegroup/cloudflare-tunnel-manager:main` (this repo, `backends/`) |
 | `cloudflared`: the tunnel connector; it carries the traffic | `cloudflare-tunnel` | `cloudflare/cloudflared:latest` (pulled on every pod start) |
+| Keel: rolls a Deployment that opted in when its image tag is pushed again | `keel` | `ghcr.io/risingtidegroup/keel-image` by version ([its repo](https://github.com/RisingTideGroup/keel-image)) |
 
-Plus the `TunnelRoute` CRD, both namespaces (restricted Pod Security, default-deny), the network
+Plus the `TunnelRoute` CRD, the namespaces (restricted Pod Security, default-deny), the network
 policies and the Cilium API-server egress.
 
 ## Install
+
+[`headlamp-install.ps1`](../installer) does all of this in one run. By hand:
 
 1. Check the cluster runs Cilium: `kubectl get crd ciliumnetworkpolicies.cilium.io`.
 2. Apply:
@@ -35,8 +38,8 @@ policies and the Cilium API-server egress.
 4. **Add Tunnel Rule**: subdomain, domain (the zones the token can see), the cluster Service and
    its port. The manager writes the tunnel route and the DNS record, and each rule shows its state:
    Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
-   Route Headlamp itself first (`headlamp / headlamp`, port `4466`) and put that hostname behind
-   a Cloudflare Access policy.
+   Route Headlamp itself first (`headlamp / headlamp`, port `4466`). To put a
+   login in front of it, add a Cloudflare Access application for that hostname.
    Only namespaces labelled `tunnel.risingtidegroup.github.io/exposable=true` can be published
    (the bundle labels `headlamp`). To publish another one, an admin runs once:
    `kubectl label namespace <ns> tunnel.risingtidegroup.github.io/exposable=true`. That also lets
@@ -46,6 +49,15 @@ policies and the Cilium API-server egress.
 
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
 `CreateContainerConfigError` and start by themselves once it exists.
+
+Keel's pod waits the same way until its webhook password exists:
+
+```bash
+kubectl -n keel patch secret keel-auth \
+  -p "{\"stringData\":{\"BASIC_AUTH_USER\":\"keel\",\"BASIC_AUTH_PASSWORD\":\"$(openssl rand -hex 24)\"}}"
+```
+
+Keel may update no Deployment until a Role in that app's namespace names it (see `keel.yaml`).
 
 Without the UI, fill in the (empty) Secret and ConfigMap the bundle ships:
 
@@ -70,8 +82,8 @@ data field), so re-applying it never resets what was saved.
 | Reconcile interval | Deployment env `RECONCILE_SECONDS` | `30` |
 | Connector replicas | Deployment `cloudflared`, or Start / Stop | `2` |
 
-A re-apply of the bundle does not undo Stop: `kubectl apply` leaves `replicas` alone while the
-manifest's value is unchanged.
+Applying the bundle by hand starts a stopped tunnel again: `kubectl apply` sets `replicas` back to
+2. `headlamp-install.ps1` keeps the current scale.
 
 ## Who may use the page
 
