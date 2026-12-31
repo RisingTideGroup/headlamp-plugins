@@ -3,7 +3,8 @@
 Installs [`deploy/install.yaml`](../deploy) (Headlamp with our plugins, the Cloudflare Tunnel,
 Keel) and publishes Headlamp at a hostname.
 
-Needs `kubectl` (`winget install -e --id Kubernetes.kubectl`), and `doctl` if the kubeconfig came
+Needs `kubectl` (`winget install -e --id Kubernetes.kubectl`; if yours has another name or is not on
+the PATH, give it with `-Kubectl C:\path\to\it.exe`, or the script asks), and `doctl` if the kubeconfig came
 from it. In PowerShell:
 
 ```powershell
@@ -56,7 +57,7 @@ A tunnel token is not needed: the manager creates the tunnel and writes that tok
 
 ## Parameters
 
-`-Kubeconfig`, `-Context`, `-Hostname` (`none` installs without publishing) and `-Tunnel` answer
+`-Kubectl`, `-Kubeconfig`, `-Context`, `-Hostname` (`none` installs without publishing) and `-Tunnel` answer
 the questions in advance; `-Yes -Context <name>` skips the confirmations, and leaves a firewall
 that is off as it is. `-Ref` installs the bundle of another branch, tag or commit than `main`. Run
 from a clone of this repo, it installs the clone's `deploy/install.yaml`.

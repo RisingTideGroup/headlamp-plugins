@@ -8,6 +8,8 @@ param([Parameter(Mandatory)][string]$Assets)
 $realApi = ${function:Invoke-Api}
 $env:PATH = (Resolve-Path $Assets).Path + [IO.Path]::PathSeparator + $env:PATH
 
+$KubectlPath = Find-Kubectl kubectl
+
 function Assert($What, $Ok) { if (-not $Ok) { throw "FAILED: $What" }; Microsoft.PowerShell.Utility\Write-Host "ok  $What" }
 function Same($What, $Got, $Want) { Assert "$What ('$Got')" ("$Got" -ceq "$Want") }
 function Throws($What, $Block, $Like) {
@@ -23,6 +25,8 @@ foreach ($bad in '10.0.0.1', '172.20.0.1', '2001:db8::1', '1', 'x') { Throws "ad
 $zones = [pscustomobject]@{ name = 'example.com' }, [pscustomobject]@{ name = 'sub.example.com' }
 Same 'longest zone' (Find-Zone a.sub.example.com $zones).name sub.example.com
 Assert 'no zone for a mere suffix' (-not (Find-Zone badexample.com $zones))
+Same 'no such kubectl' (Find-Kubectl no-such-program) ''
+Same 'a program that is not kubectl' (Find-Kubectl etcd) ''
 # The real HTTP call, to a server that answers as Cloudflare does: once with an error, once well.
 function Get-Port { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $l.LocalEndpoint.Port; $l.Stop() }
 $web = Get-Port
@@ -127,6 +131,15 @@ try {
     }
     $env:CLOUDFLARE_API_TOKEN = 'cf-token'; $env:DIGITALOCEAN_ACCESS_TOKEN = 'do-token'
     $Hostname = 'headlamp.example.com'; $script:NatVpc = 'v1'; $Tunnel = 'test'
+
+    # --- which kubectl ---
+    $real = $KubectlPath; $named = Join-Path (New-Item -ItemType Directory "$dir/my tools").FullName ('kubectl-v1' + [IO.Path]::GetExtension($real))
+    Copy-Item $real $named
+    $Kubectl = $named; Throws 'kubectl by path' { Run 'n' } 'Stopped'; Same '  used' $KubectlPath $named
+    $Kubectl = 'no-such-program'; Throws 'wrong -Kubectl' { Run '' } 'not a kubectl'; $Kubectl = ''
+    $path = $env:PATH; $env:PATH = Split-Path $named
+    Throws 'kubectl not found: asked until one fits' { Run 'nope kubectl-v1 n' } 'Stopped'; Same '  used' $KubectlPath $named
+    $env:PATH = $path; $KubectlPath = $real
 
     # --- refusals, before anything is installed ---
     Refused 'wrong cluster' 'n' 'Stopped'

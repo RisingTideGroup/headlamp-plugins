@@ -10,6 +10,7 @@ DIGITALOCEAN_ACCESS_TOKEN. See README.md in this folder.
 #>
 [CmdletBinding()]
 param(
+    [string]$Kubectl,                   # name or path of the kubectl program; default: kubectl
     [string]$Kubeconfig,                # default: KUBECONFIG, else .kube\config in your profile
     [string]$Context,                   # default: the kubeconfig's current one
     [string]$Hostname,                  # for Headlamp; "none" installs without publishing it
@@ -76,6 +77,18 @@ function Wait-Until($Seconds, [scriptblock]$Done) {
 
 # --- kubectl --------------------------------------------------------------------------------
 
+# The full path of a kubectl given by name (on the PATH) or by path, or nothing if it is not one.
+function Find-Kubectl($Name) {
+    $ErrorActionPreference = 'Continue'
+    $Name = "$Name".Trim().Trim('"', "'")
+    if (-not $Name) { return }
+    if (Test-Path -LiteralPath $Name -PathType Leaf) { $path = (Resolve-Path -LiteralPath $Name).ProviderPath }
+    else { $path = @(Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue)[0].Source }
+    if (-not $path) { return }
+    try { $said = "$(& $path version --client 2>&1)" } catch { return }
+    if ($said -match 'Client Version') { $path }
+}
+
 # Runs kubectl on the chosen cluster and returns its output. Secrets go in through $InputText
 # (stdin), never as arguments, which other programs on the computer can see.
 function Invoke-Kube([string[]]$Arguments, [string]$InputText, [switch]$AllowMissing) {
@@ -85,9 +98,9 @@ function Invoke-Kube([string[]]$Arguments, [string]$InputText, [switch]$AllowMis
         # In a UTF-8 console, 5.1 starts a program's stdin with a byte order mark, which kubectl
         # does not accept, unless the console's encoding is one without the mark.
         $console = $null; try { $console = [Console]::InputEncoding; [Console]::InputEncoding = $OutputEncoding } catch { $null = $_ }
-        try { $out = $InputText | & kubectl $all 2>&1; $code = $LASTEXITCODE }
+        try { $out = $InputText | & $script:KubectlPath $all 2>&1; $code = $LASTEXITCODE }
         finally { if ($console) { try { [Console]::InputEncoding = $console } catch { $null = $_ } } }
-    } else { $out = & kubectl $all 2>&1; $code = $LASTEXITCODE }
+    } else { $out = & $script:KubectlPath $all 2>&1; $code = $LASTEXITCODE }
     $err = @($out | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n"
     $text = @($out | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
     if ($code -ne 0) {
@@ -378,12 +391,14 @@ function Get-Bundle {
 
 function Install-Stack {
     if ($Yes -and -not $Context) { throw '-Yes needs -Context, so the cluster is always named' }
-    if (-not (Get-Command kubectl -ErrorAction SilentlyContinue)) {
-        throw 'kubectl is not installed. On Windows: winget install -e --id Kubernetes.kubectl  Then open a new window.'
-    }
+    $program = $Kubectl
+    if (-not $program -and (Find-Kubectl kubectl)) { $program = 'kubectl' }
+    if (-not $program) { Write-Host 'No kubectl on the PATH. To install it: winget install -e --id Kubernetes.kubectl  Then open a new window.' }
+    $program = Read-Value 'Name or path of the kubectl program' $program '' { param($v) if (-not (Find-Kubectl $v)) { "'$v' is not a kubectl that runs" } }
+    $script:KubectlPath = Find-Kubectl $program
     $default = "$env:KUBECONFIG"; if (-not $default) { $default = Join-Path (Join-Path $HOME .kube) config }
     $script:Kubeconfig = Read-Value 'Kubeconfig file' $Kubeconfig $default { param($v) if (-not (Test-Path -LiteralPath $v -PathType Leaf)) { "No file $v" } }
-    if (-not $Context) { $script:Context = "$(& kubectl --kubeconfig $script:Kubeconfig config current-context)".Trim() }
+    if (-not $Context) { $script:Context = "$(& $script:KubectlPath --kubeconfig $script:Kubeconfig config current-context)".Trim() }
     if (-not $script:Context) { throw 'The kubeconfig has no current context; name one with -Context' }
     $view = Invoke-Kube 'config', 'view', '--minify', '-o', 'json' | ConvertFrom-Json
     $server = $view.clusters[0].cluster.server
