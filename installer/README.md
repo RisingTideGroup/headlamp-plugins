@@ -29,7 +29,8 @@ Mac or Linux, use PowerShell 7: `pwsh -File headlamp-install.ps1`.
    cluster has the tunnel's name.
 4. Installs, and generates Keel's webhook password.
 5. Publishes the hostname: the tunnel manager creates the tunnel and the DNS record.
-6. Waits until the URL answers from outside.
+6. Waits until Cloudflare answers for the URL. It asks the zone's nameservers and Cloudflare directly,
+   never this computer's DNS, which would remember a "no such name" for 30 minutes.
 
 The URL is open to the internet. Without a Kubernetes token a visitor gets Headlamp's page, its
 plugins and the cluster's version, and nothing else from the cluster. To put a login in front, add
