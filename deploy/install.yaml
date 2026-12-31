@@ -629,7 +629,7 @@ spec:
             secretKeyRef:
               key: BASIC_AUTH_PASSWORD
               name: keel-auth
-        image: ghcr.io/risingtidegroup/keel-image:0.22.4-rtg.1
+        image: ghcr.io/risingtidegroup/keel-image:0.22.4-rtg.1@sha256:730e92b48fb69a47870dd94a37d08bd921a3f334eaff4d989fbae464c7de626c
         livenessProbe:
           httpGet:
             path: /healthz
