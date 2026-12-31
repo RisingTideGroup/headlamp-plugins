@@ -1,4 +1,4 @@
-// rtg-install puts the Rising Tide stack (deploy/install.yaml: Headlamp with our plugins, the
+// headlamp-install puts the Rising Tide stack (deploy/install.yaml: Headlamp with our plugins, the
 // Cloudflare Tunnel, Keel) on a cluster in one run, and publishes Headlamp at a hostname behind
 // Cloudflare Access. See README.md in this directory.
 package main
@@ -27,7 +27,7 @@ func main() {
 	flag.BoolVar(&yes, "yes", false, "do not ask for confirmation; needs -context")
 	flag.BoolVar(&version, "version", false, "print the version")
 	flag.Usage = func() {
-		fmt.Fprint(flag.CommandLine.Output(), `Usage: rtg-install [flags]
+		fmt.Fprint(flag.CommandLine.Output(), `Usage: headlamp-install [flags]
 
 Asks for whatever the flags and these environment variables leave out:
   CLOUDFLARE_API_TOKEN       kept in the cluster for the tunnel manager
@@ -45,7 +45,7 @@ Asks for whatever the flags and these environment variables leave out:
 		return
 	}
 	if err := start(o, yes); err != nil {
-		fmt.Fprintln(os.Stderr, "\nrtg-install:", err)
+		fmt.Fprintln(os.Stderr, "\nheadlamp-install:", err)
 		os.Exit(1)
 	}
 }

@@ -1,15 +1,16 @@
-# rtg-install — the whole stack on a new cluster, in one run
+# headlamp-install — the whole stack on a new cluster, in one run
 
 Installs [`deploy/install.yaml`](../deploy) (Headlamp with our plugins, the Cloudflare Tunnel,
 Keel) and publishes Headlamp at a hostname behind a Cloudflare Access login. One file, no
 `kubectl` needed; a kubeconfig that calls `doctl` for its token still needs `doctl`.
 
 ```bash
-rtg-install          # asks for everything
+headlamp-install          # asks for everything
 ```
 
-Get it from the newest Build run on `main` (Actions → Build → the run → Artifacts →
-`rtg-install`), or build it: `go build -o rtg-install ./installer`.
+Download it from [Releases](https://github.com/RisingTideGroup/headlamp-plugins/releases), or
+build it: `go build -o headlamp-install ./installer`. The files are not signed. On a Mac or Linux
+run `chmod +x <file>` first; on a Mac, `xattr -d com.apple.quarantine <file>` clears the warning.
 
 ## What it does
 
@@ -43,7 +44,7 @@ A tunnel token is not needed: the manager creates the tunnel and writes that tok
 ## Without questions
 
 ```bash
-rtg-install -yes -context do-nyc1-example -hostname headlamp.example.com -allow @example.com
+headlamp-install -yes -context do-nyc1-example -hostname headlamp.example.com -allow @example.com
 ```
 
 `-hostname none` installs without publishing. `-update-existing` takes over an installation made

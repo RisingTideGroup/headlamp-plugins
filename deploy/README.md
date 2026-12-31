@@ -14,7 +14,7 @@ policies and the Cilium API-server egress.
 
 ## Install
 
-[`rtg-install`](../installer) does all of this in one run. By hand:
+[`headlamp-install`](../installer) does all of this in one run. By hand:
 
 1. Check the cluster runs Cilium: `kubectl get crd ciliumnetworkpolicies.cilium.io`.
 2. Apply:

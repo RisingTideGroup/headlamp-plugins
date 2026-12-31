@@ -9,7 +9,7 @@
 #
 # Every webhook asks for the user and password in Secret keel-auth. The bundle ships that Secret
 # EMPTY (no data field), so re-applying it never resets the password. Until it is filled in, the
-# pod waits in CreateContainerConfigError, so Keel never runs with open webhooks. rtg-install
+# pod waits in CreateContainerConfigError, so Keel never runs with open webhooks. headlamp-install
 # generates it; by hand:
 #   kubectl -n keel patch secret keel-auth \
 #     -p '{"stringData":{"BASIC_AUTH_USER":"keel","BASIC_AUTH_PASSWORD":"<long random>"}}'

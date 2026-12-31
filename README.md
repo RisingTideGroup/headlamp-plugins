@@ -13,7 +13,7 @@ Rising Tide's [Headlamp](https://headlamp.dev) plugins, and the Headlamp image b
 
 ## Deploy
 
-[`rtg-install`](installer) sets up a new cluster in one run: it asks for the kubeconfig, a
+[`headlamp-install`](installer) sets up a new cluster in one run: it asks for the kubeconfig, a
 Cloudflare API token and a hostname, installs everything below, and publishes Headlamp at that
 hostname behind a Cloudflare Access login.
 

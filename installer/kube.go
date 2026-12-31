@@ -25,10 +25,10 @@ import (
 )
 
 const (
-	fieldManager = "rtg-install"
+	fieldManager = "headlamp-install"
 	// Values people may change later (tokens, settings) have another owner than the bundle, so
 	// applying the bundle again, which ships them empty, does not remove them.
-	settingsManager = "rtg-install-settings"
+	settingsManager = "headlamp-install-settings"
 	tunnelNS        = "cloudflare-tunnel"
 )
 
