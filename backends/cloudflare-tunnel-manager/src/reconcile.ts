@@ -5,11 +5,17 @@
 // Takeover guard: a tunnel this cluster has never written (no matching tunnel-id annotation on
 // the cloudflared token Secret) that already has routes belongs to someone else (EasyPanel,
 // another cluster, a hand-built tunnel). The manager refuses it, BEFORE writing its token, so
-// no cloudflared of ours ever joins it, unless the settings say TUNNEL_ADOPT=replace.
+// no cloudflared of ours ever joins it, unless the settings say TUNNEL_ADOPT=keep (its routes stay
+// and are reported as differences) or =replace (they go). One whose routes are in a file beside its
+// own cloudflared is always refused: writing to it would switch it over to an empty list.
+//
+// Changing tunnels: our hostnames' DNS (Headlamp's own among them) still points at the last tunnel.
+// It is moved only once a cloudflared that started after the new token was written is connected to
+// the new one, so a hostname never points at a tunnel that none of our connectors serves.
 
 import type { Cloudflare, Tunnel } from './cloudflare.ts'
 import type { Kube } from './kube.ts'
-import { planTunnel, sameIngress, zoneFor, type DnsRecord, type IngressRule, type RouteStatus } from './plan.ts'
+import { planTunnel, ruleKey, ruleValue, sameIngress, zoneFor, type Base, type Difference, type DnsRecord, type IngressRule, type Plan, type RouteStatus } from './plan.ts'
 import type { Settings } from './settings.ts'
 
 export interface ReconcileConfig extends Settings {
@@ -25,6 +31,10 @@ export interface ReconcileResult {
   dnsCreated: string[]
   dnsDeleted: string[]
   statuses: Record<string, RouteStatus>
+  differences: Difference[]
+  /** Hostnames still on the last tunnel, waiting for our connector on this one. */
+  waiting: string[]
+  elsewhere: Plan['elsewhere']
 }
 
 export class TakeoverRefused extends Error {
@@ -32,18 +42,51 @@ export class TakeoverRefused extends Error {
     super(
       `tunnel "${tunnel.name}" (${tunnel.id}) already routes ${hostnames.length} hostname(s) ` +
         `(${hostnames.slice(0, 5).join(', ')}${hostnames.length > 5 ? ', …' : ''}) and was not created by this cluster; ` +
-        `left untouched. Pick or create another tunnel, or allow replacing its routes (TUNNEL_ADOPT=replace).`,
+        `left untouched. Pick or create another tunnel, or take this one over with its routes (TUNNEL_ADOPT=keep).`,
     )
     this.name = 'TakeoverRefused'
   }
 }
+
+export class LocallyManaged extends Error {
+  constructor(tunnel: Tunnel) {
+    super(
+      `tunnel "${tunnel.name}" (${tunnel.id}) keeps its routes in a configuration file beside its own cloudflared, not in Cloudflare, ` +
+        'so they cannot be read from here; left untouched. Move it to remote management in Cloudflare first, or pick another tunnel.',
+    )
+    this.name = 'LocallyManaged'
+  }
+}
+
+/** Every rule as its own base: what is there now counts as written by us. */
+export const baseOf = (rules: IngressRule[]): Base => Object.fromEntries(rules.map((r) => [ruleKey(r), ruleValue(r)]))
 
 /** Hostname rules of an ingress (the catch-all has none). */
 export function routedHostnames(ingress: IngressRule[]): string[] {
   return ingress.filter((r) => r.hostname).map((r) => r.hostname as string)
 }
 
-export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube, log: (m: string) => void = () => {}): Promise<ReconcileResult> {
+/** What somebody picked on the page, for one pass. */
+export interface Fix {
+  /** A difference's key: make Cloudflare match the TunnelRoutes (put back, overwrite or remove). */
+  useCluster?: string
+  /** A hostname whose CNAME goes elsewhere: point it at this tunnel. */
+  pointHere?: string
+}
+
+export async function reconcile(
+  cfg: ReconcileConfig,
+  cf: Cloudflare,
+  kube: Kube,
+  log: (m: string) => void = () => {},
+  fix: Fix = {},
+): Promise<ReconcileResult> {
+  const state = await kube.tunnelState(cfg.tokenSecretName)
+  if (state.notOurs) {
+    throw new Error(
+      `Secret ${cfg.tokenSecretName} was not created by this manager, so nothing was changed. Set TOKEN_SECRET_NAME on the manager's Deployment to another name.`,
+    )
+  }
   let tunnel: Tunnel | null = cfg.tunnelId ? await cf.getTunnel(cfg.tunnelId) : await cf.findTunnel(cfg.tunnelName)
   let created = false
   if (!tunnel) {
@@ -54,14 +97,32 @@ export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube
   const target = `${tunnel.id}.cfargotunnel.com`
 
   const current = await cf.getIngress(tunnel.id)
-  if (!created && (await kube.ownedTunnelId(cfg.tokenSecretName)) !== tunnel.id) {
+  let base: Base
+  if (created) base = {}
+  else if (state.tunnelId === tunnel.id) {
+    // A manager without a base overwrote whatever it did not know, so all of it is ours.
+    base = state.base ?? baseOf(current)
+  } else {
+    if (tunnel.config_src === 'local') throw new LocallyManaged(tunnel)
     const foreign = routedHostnames(current)
     if (foreign.length > 0 && !cfg.adopt) throw new TakeoverRefused(tunnel, foreign)
-    log(`taking over tunnel ${tunnel.name} (${tunnel.id})${foreign.length ? `, replacing ${foreign.length} existing route(s)` : ''}`)
+    base = cfg.adopt === 'replace' ? baseOf(current) : {}
+    const what = foreign.length ? `, ${cfg.adopt === 'replace' ? 'replacing' : 'keeping'} ${foreign.length} existing route(s)` : ''
+    log(`taking over tunnel ${tunnel.name} (${tunnel.id})${what}`)
   }
 
-  const tokenChanged = await kube.ensureTokenSecret(cfg.tokenSecretName, await cf.tunnelToken(tunnel.id), tunnel.id)
+  const tokenChanged = await kube.ensureTokenSecret(cfg.tokenSecretName, await cf.tunnelToken(tunnel.id), tunnel.id, cfg.adopt === 'keep')
   if (tokenChanged) log(`wrote the tunnel token to Secret ${cfg.tokenSecretName}`)
+  // Before anything else can fail: otherwise the next pass would take foreign rules for our own.
+  await kube.saveBase(cfg.tokenSecretName, base)
+  const now = tokenChanged ? await kube.tunnelState(cfg.tokenSecretName) : state
+
+  if (fix.useCluster !== undefined) {
+    // Count what Cloudflare has as written by us: then only the cluster's side differs, and it wins.
+    const there = current.find((r) => ruleKey(r) === fix.useCluster)
+    if (there) base = { ...base, [fix.useCluster]: ruleValue(there) }
+    else base = Object.fromEntries(Object.entries(base).filter(([k]) => k !== fix.useCluster))
+  }
 
   const routes = await kube.listRoutes()
 
@@ -84,13 +145,30 @@ export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube
   }
   for (const zid of Object.values(zoneIds)) add(await cf.recordsPointingAt(zid, target))
 
-  const plan = planTunnel({ routes, zones, target, zoneIds, dns })
+  const plan = planTunnel({
+    routes, zones, target, zoneIds, dns, current, base, previousTargets: now.previous.map((id) => `${id}.cfargotunnel.com`),
+    pointHere: fix.pointHere ? [fix.pointHere] : [],
+  })
 
   let ingressChanged = false
   if (!sameIngress(current, plan.ingress)) {
     await cf.putIngress(tunnel.id, plan.ingress)
     ingressChanged = true
     log(`tunnel ingress updated: ${plan.ingress.length - 1} route(s)`)
+  }
+  await kube.saveBase(cfg.tokenSecretName, plan.base)
+
+  const point = async (d: DnsRecord) => {
+    await cf.pointRecord(d.zoneId, d.id, target)
+    log(`DNS moved: ${d.name} -> ${target}`)
+  }
+  for (const d of plan.takeDns) await point(d)
+  let waiting: string[] = []
+  if (plan.moveDns.length) {
+    // A minute of slack for clocks that differ.
+    const joined = (await cf.connectorStarts(tunnel.id)).some((t) => t >= now.since - 60_000)
+    if (!joined) waiting = plan.moveDns.map((d) => d.name)
+    for (const d of joined ? plan.moveDns : []) await point(d)
   }
 
   const dnsCreated: string[] = []
@@ -110,5 +188,5 @@ export async function reconcile(cfg: ReconcileConfig, cf: Cloudflare, kube: Kube
     await kube.setStatus(name, status).catch((e: unknown) => log(`status for ${name} not written: ${(e as Error).message}`))
   }
 
-  return { tunnel, zones, created, tokenChanged, ingressChanged, dnsCreated, dnsDeleted, statuses: plan.statuses }
+  return { tunnel, zones, created, tokenChanged, ingressChanged, dnsCreated, dnsDeleted, statuses: plan.statuses, differences: plan.differences, waiting, elsewhere: plan.elsewhere }
 }

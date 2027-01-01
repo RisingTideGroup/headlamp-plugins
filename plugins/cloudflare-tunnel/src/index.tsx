@@ -24,6 +24,21 @@ import Typography from '@mui/material/Typography';
 import { useCallback, useEffect, useState } from 'react';
 import {
   CfTunnel,
+  Choice,
+  Cluster,
+  Difference,
+  fix,
+  getTunnelRoutes,
+  importRule,
+  IngressRule,
+  listOtherTunnels,
+  OtherTunnel,
+  readCluster,
+  restartConnector,
+  scaleOtherTunnel,
+  takeOver,
+  toRule,
+  TunnelRoutes,
   checkRule,
   createRule,
   DEFAULT_REPLICAS,
@@ -71,7 +86,7 @@ function stateLabel(state: string, title?: string) {
   const status =
     state === 'Ready' || state === 'Running' || state === 'Isolated'
       ? 'success'
-      : state === 'Pending' || state === 'Starting' || state === 'Degraded' || state === 'Partly open'
+      : state === 'Pending' || state === 'Starting' || state === 'Degraded' || state === 'Partly open' || / Cloudflare$| elsewhere$/.test(state)
       ? 'warning'
       : state === 'Stopped'
       ? ''
@@ -88,6 +103,7 @@ function stateLabel(state: string, title?: string) {
 function TunnelCard(props: {
   status: ManagerStatus | null;
   connector: DeploymentState | null;
+  others: OtherTunnel[];
   onChanged: () => void;
 }) {
   const { status, connector } = props;
@@ -110,7 +126,22 @@ function TunnelCard(props: {
     }
   }
 
+  async function act(question: string, what: () => Promise<void>) {
+    if (question && !window.confirm(question)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await what();
+      props.onChanged();
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const pass = status?.lastPass;
+  const waiting = pass?.waiting ?? [];
   return (
     <SectionBox title="Cloudflare Tunnel">
       <Stack spacing={1.5}>
@@ -138,6 +169,39 @@ function TunnelCard(props: {
         <Button variant="outlined" fullWidth onClick={toggle} disabled={busy || !connector}>
           {running ? 'Stop Tunnel' : 'Start Tunnel'}
         </Button>
+        {waiting.length > 0 && connector && (
+          <Alert
+            severity="warning"
+            action={
+              <Button size="small" disabled={busy} onClick={() => act('', () => restartConnector(request, connector.name))}>
+                Restart tunnel
+              </Button>
+            }
+          >
+            {waiting.join(', ')} moves to this tunnel once our cloudflared has restarted on it.
+          </Alert>
+        )}
+        {props.others.map(o => (
+          <Stack key={`${o.namespace}/${o.name}`} direction="row" spacing={1} alignItems="center">
+            <Typography variant="body2" sx={{ flexGrow: 1 }}>
+              Another tunnel in this cluster: <strong>{o.namespace}/{o.name}</strong> ({o.replicas ? 'running' : 'stopped'})
+            </Typography>
+            <Button
+              size="small"
+              disabled={busy}
+              onClick={() =>
+                act(
+                  o.replicas
+                    ? `Stop ${o.namespace}/${o.name}? Hostnames that only it serves go offline. If you took its tunnel over, ours serves them now.`
+                    : `Start ${o.namespace}/${o.name} again?`,
+                  () => scaleOtherTunnel(request, o, o.replicas ? 0 : 1)
+                )
+              }
+            >
+              {o.replicas ? 'Stop it' : 'Start it'}
+            </Button>
+          </Stack>
+        ))}
         {error && <Alert severity="error">{error}</Alert>}
       </Stack>
     </SectionBox>
@@ -146,7 +210,7 @@ function TunnelCard(props: {
 
 // --- Config: token → account → tunnel ---------------------------------------------------------
 
-function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
+function ConfigCard(props: { status: ManagerStatus; connector: DeploymentState | null; onSaved: () => void; onTakeOver: (accountId: string, tunnelId: string) => void }) {
   const saved = props.status.settings;
   const [token, setToken] = useState('');
   const [accounts, setAccounts] = useState<Named[] | null>(null);
@@ -154,7 +218,6 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
   const [tunnels, setTunnels] = useState<CfTunnel[] | null>(null);
   const [tunnelChoice, setTunnelChoice] = useState(saved.tunnelId || (saved.tunnelName ? NEW_TUNNEL : ''));
   const [newName, setNewName] = useState(saved.tunnelName);
-  const [adopt, setAdopt] = useState(saved.adopt);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -212,7 +275,7 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
     tokenSet &&
     /^[0-9a-f]{32}$/.test(accountId) &&
     (tunnelChoice === NEW_TUNNEL ? nameOk : !!picked) &&
-    (!foreign || adopt) &&
+    !foreign &&
     !busy;
 
   async function save() {
@@ -225,10 +288,14 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
         accountId,
         tunnelId: tunnelChoice === NEW_TUNNEL ? '' : tunnelChoice,
         tunnelName: tunnelChoice === NEW_TUNNEL ? newName : '',
-        adopt: !!foreign && adopt,
+        adopt: false,
       });
       setToken('');
+      const before = props.status.lastPass?.tunnel?.id;
       const s = await reconcileNow(request);
+      // cloudflared reads its token only when it starts.
+      const moved = s.lastPass?.ok && before && s.lastPass.tunnel?.id !== before;
+      if (moved && props.connector?.ours && props.connector.replicas > 0) await restartConnector(request, props.connector.name);
       setNotice(
         s.lastPass?.ok ? `Saved. Tunnel ${s.lastPass.tunnel?.name ?? ''} is in step.` : `Saved. The manager reports: ${s.lastPass?.error ?? 'pending'}`
       );
@@ -307,7 +374,6 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
             value={tunnelChoice === NEW_TUNNEL || tunnels?.some(t => t.id === tunnelChoice) ? tunnelChoice : ''}
             onChange={e => {
               setTunnelChoice(e.target.value);
-              setAdopt(false);
             }}
           >
             <MenuItem value={NEW_TUNNEL}>+ Create a new tunnel</MenuItem>
@@ -334,17 +400,23 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
           )}
         </Stack>
 
+        {props.connector && !props.connector.ours && (
+          <Typography variant="body2" color="text.secondary">
+            {NAMESPACE}/{props.connector.name} is your own cloudflared and keeps its own token, so it runs the same tunnel
+            whatever is picked here. Pick the tunnel it runs.
+          </Typography>
+        )}
         {foreign && (
-          <Alert severity="warning">
-            <strong>{foreign.name}</strong> already routes {foreign.hostnames.length} hostname(s) that this cluster did not
-            create ({foreign.hostnames.slice(0, 6).join(', ')}
-            {foreign.hostnames.length > 6 ? ', …' : ''}). Using it REPLACES all of them with this cluster's rules, and this
-            cluster's cloudflared joins it. For anything already in use (EasyPanel, another cluster), create a new tunnel
-            instead.
-            <FormControlLabel
-              control={<Checkbox checked={adopt} onChange={e => setAdopt(e.target.checked)} />}
-              label={`Replace ${foreign.name}'s ${foreign.hostnames.length} existing route(s)`}
-            />
+          <Alert
+            severity="info"
+            action={
+              <Button size="small" onClick={() => props.onTakeOver(accountId, foreign.id)}>
+                Compare
+              </Button>
+            }
+          >
+            <strong>{foreign.name}</strong> already routes {foreign.hostnames.length} hostname(s). You can take it over with
+            its routes: compare it with this cluster first. Nothing changes until you confirm.
           </Alert>
         )}
 
@@ -600,7 +672,17 @@ function RulesCard(props: { routes: TunnelRoute[] | null; status: ManagerStatus;
                 InputProps={{ readOnly: true }}
               />
               {stateLabel(r.state, r.message)}
-              <Button onClick={() => open(r)}>Edit</Button>
+              {r.originRequest && (
+                <Tooltip title={JSON.stringify(r.originRequest)}>
+                  <Typography variant="body2" color="text.secondary">
+                    + settings
+                  </Typography>
+                </Tooltip>
+              )}
+              {/* The form knows http and https only, and would turn any other rule into one. */}
+              <Button onClick={() => open(r)} disabled={!r.service.startsWith('http')}>
+                Edit
+              </Button>
               <Button color="error" onClick={() => remove(r)}>
                 Remove
               </Button>
@@ -638,6 +720,288 @@ function RulesCard(props: { routes: TunnelRoute[] | null; status: ManagerStatus;
       />
       )}
     </SectionBox>
+  );
+}
+
+// --- Cloudflare compared with this cluster ------------------------------------------------------
+
+const ruleText = (r: IngressRule) =>
+  `${r.hostname ?? 'Everything else'}${r.path ? ` ${r.path}` : ''} → ${r.service}${r.originRequest && Object.keys(r.originRequest).length ? ` (${Object.keys(r.originRequest).join(', ')})` : ''}`;
+
+function DifferencesCard(props: { status: ManagerStatus; routes: TunnelRoute[] | null; connector: DeploymentState | null; others: OtherTunnel[]; onChanged: () => void }) {
+  const pass = props.status.lastPass;
+  const differences = pass?.differences ?? [];
+  const elsewhere = pass?.elsewhere ?? [];
+  const some = differences.length > 0;
+  const [cluster, setCluster] = useState<Cluster | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (some) readCluster(request).then(setCluster, e => setError(`Services could not be listed: ${message(e)}`));
+  }, [some]);
+  if (!some && elsewhere.length === 0) return null;
+
+  // A short Service name is relative to the cloudflared that used it.
+  const oldNamespace = props.connector && !props.connector.ours ? NAMESPACE : props.others.length === 1 ? props.others[0].namespace : '';
+  const zones = pass?.zones ?? [];
+  const taken = (props.routes ?? []).map(r => r.name);
+
+  async function act(question: string, what: () => Promise<unknown>) {
+    if (question && !window.confirm(question)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await what();
+    } catch (e) {
+      setError(message(e));
+    }
+    props.onChanged();
+    setBusy(false);
+  }
+  const button = (label: string, question: string, what: () => Promise<unknown>) => (
+    <Button key={label} size="small" disabled={busy} onClick={() => void act(question, what)}>
+      {label}
+    </Button>
+  );
+
+  function fixes(d: Difference) {
+    const name = d.cloudflare?.hostname ?? d.cluster?.hostname ?? 'everything else';
+    const as = d.cloudflare && cluster ? toRule(d.cloudflare, cluster, oldNamespace, zones) : null;
+    const importing = (existing: string | null) => async () => {
+      await importRule(request, as!.rule!, zones, taken, existing);
+      await reconcileNow(request);
+    };
+    const useCluster = () => fix(request, { useCluster: d.key });
+    return {
+      problem: as?.problem,
+      buttons:
+        d.kind === 'missing'
+          ? [
+              button('Put it back', '', useCluster),
+              button('Delete the rule', `Delete the rule for ${name} here too? Its DNS record is deleted if the manager created it.`, async () => {
+                await deleteRule(request, d.route!);
+                await reconcileNow(request);
+              }),
+            ]
+          : [
+              as?.rule && button(d.kind === 'unknown' ? 'Add it here' : "Use Cloudflare's", '', importing(d.route)),
+              d.kind === 'unknown'
+                ? button('Remove from Cloudflare', `Remove ${name} from the tunnel? It stops working.`, useCluster)
+                : button("Use this cluster's", `Overwrite Cloudflare's rule for ${name} with ${d.cluster!.service}?`, useCluster),
+            ],
+    };
+  }
+
+  return (
+    <SectionBox title="Differences from Cloudflare">
+      <Stack spacing={1}>
+        <Typography variant="body2" color="text.secondary">
+          Left as they are until you choose.
+        </Typography>
+        {differences.map(d => {
+          const f = fixes(d);
+          return (
+            <Stack key={d.key} direction="row" spacing={1} alignItems="center">
+              {stateLabel({ unknown: 'Only in Cloudflare', changed: 'Changed in Cloudflare', missing: 'Removed in Cloudflare' }[d.kind])}
+              <Box sx={{ flexGrow: 1 }}>
+                <Typography variant="body2">{ruleText(d.cloudflare ?? d.cluster!)}</Typography>
+                {d.kind === 'changed' && (
+                  <Typography variant="body2" color="text.secondary">
+                    Here: {ruleText(d.cluster!)}
+                  </Typography>
+                )}
+                {f.problem && d.cloudflare?.hostname && (
+                  <Typography variant="body2" color="text.secondary">
+                    Cannot be added here: {f.problem}
+                  </Typography>
+                )}
+              </Box>
+              {f.buttons}
+            </Stack>
+          );
+        })}
+        {elsewhere.map(x => (
+          <Stack key={x.hostname} direction="row" spacing={1} alignItems="center">
+            {stateLabel('DNS elsewhere')}
+            <Typography variant="body2" sx={{ flexGrow: 1 }}>
+              {x.hostname} points at {x.content}
+            </Typography>
+            {button('Point it here', `Point ${x.hostname} at this tunnel? It stops going to ${x.content}.`, () => fix(request, { pointHere: x.hostname }))}
+          </Stack>
+        ))}
+        {error && (
+          <Alert severity="error" onClose={() => setError(null)}>
+            {error}
+          </Alert>
+        )}
+      </Stack>
+    </SectionBox>
+  );
+}
+
+/** An existing tunnel, rule by rule, before this cluster joins it. */
+function TakeOverDialog(props: {
+  accountId: string;
+  tunnelId: string;
+  connector: DeploymentState | null;
+  routes: TunnelRoute[];
+  others: OtherTunnel[];
+  onClose: () => void;
+}) {
+  const { accountId, tunnelId, others } = props;
+  const [tunnel, setTunnel] = useState<TunnelRoutes | null>(null);
+  const [cluster, setCluster] = useState<Cluster | null>(null);
+  const [zones, setZones] = useState<string[]>([]);
+  const [blocked, setBlocked] = useState<string | null>(null);
+  // Somebody's own cloudflared in our namespace serves this tunnel already: nothing joins, nothing to stop.
+  const own = props.connector && !props.connector.ours ? { namespace: NAMESPACE, name: props.connector.name } : null;
+  const candidates = own ? [own] : others;
+  const [old, setOld] = useState(candidates.length === 1 ? `${candidates[0].namespace}/${candidates[0].name}` : '');
+  const [choices, setChoices] = useState<Record<number, Choice>>({});
+  const [step, setStep] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    setError(null);
+    Promise.all([getTunnelRoutes(request, accountId, tunnelId), readCluster(request), listZones(request, accountId), listIsolation(request)]).then(
+      ([t, c, z, iso]) => {
+        setTunnel(t);
+        setCluster(c);
+        setZones(z.map(x => x.name));
+        // Both tunnels serve it side by side for a while, so the old one has to reach Headlamp too.
+        setBlocked(
+          iso.stack.find(s => s.id === 'headlamp')?.on
+            ? 'Headlamp is isolated, so the old tunnel cannot reach it while both run. Switch its isolation off first, and on again when the old tunnel is stopped.'
+            : iso.stack.find(s => s.id === 'tunnel')?.old.length
+            ? "Our tunnel still has an older install's network policies, which keep it from most apps. Update them under Network Isolation first."
+            : null
+        );
+      },
+      e => setError(message(e))
+    );
+  }, [accountId, tunnelId]);
+  useEffect(load, [load]);
+
+  const oldNamespace = old.split('/')[0];
+  const rows = (tunnel?.rules ?? [])
+    .map((rule, i) => ({ rule, i }))
+    .filter(({ rule }) => rule.hostname || rule.path || rule.service !== 'http_status:404')
+    .map(({ rule, i }) => {
+      const as = cluster ? toRule(rule, cluster, oldNamespace, zones) : null;
+      const here = props.routes.find(r => r.hostname === rule.hostname?.toLowerCase() && (r.path ?? '') === (rule.path ?? ''));
+      return { rule, i, here, as: as?.rule, problem: as?.problem, choice: choices[i] ?? (as?.rule ? ('import' as Choice) : undefined) };
+    });
+  const undecided = rows.filter(r => !r.choice && !r.here).length;
+  const ready = !!tunnel && !tunnel.local && !!cluster && !!props.connector && props.connector.replicas > 0 && !blocked && undecided === 0;
+
+  async function go() {
+    setError(null);
+    try {
+      await takeOver(
+        request,
+        { accountId, tunnel: tunnel!, zones, rows: rows.map(r => ({ rule: r.rule, as: r.as, choice: r.here ? 'leave' : r.choice! })) },
+        own ? null : props.connector!.name,
+        setStep
+      );
+      setDone(true);
+    } catch (e) {
+      setError(message(e));
+    }
+    setStep(null);
+  }
+
+  return (
+    <Dialog open onClose={() => !step && props.onClose()} maxWidth="lg" fullWidth>
+      <DialogTitle>Take over {tunnel?.name ?? 'a tunnel'} with its routes</DialogTitle>
+      <DialogContent>
+        <Stack spacing={2} sx={{ mt: 1 }}>
+          {!tunnel && !error && <Loader title="Reading the tunnel" />}
+          {tunnel?.local && (
+            <Alert severity="warning">
+              This tunnel keeps its routes in a file beside its own cloudflared, so they cannot be read from Cloudflare. Nothing
+              was changed.
+            </Alert>
+          )}
+          {blocked && <Alert severity="warning">{blocked}</Alert>}
+          {props.connector?.replicas === 0 && <Alert severity="warning">Start our tunnel first.</Alert>}
+          {tunnel && !tunnel.local && !done && (
+            <>
+              <Typography variant="body2">
+                {own
+                  ? `${NAMESPACE}/${own.name} goes on serving this tunnel, and its DNS records stay as they are. Only take over the tunnel it runs: it cannot be moved to another.`
+                  : 'Our cloudflared joins this tunnel next to the old one, and its DNS records stay as they are. Hostnames already on our tunnel move over with it; they can be unreachable for about a minute, Headlamp included.'}
+              </Typography>
+              <TextField
+                select
+                size="small"
+                label="The old tunnel runs as"
+                value={old}
+                helperText="Short Service names belong to its namespace."
+                onChange={e => setOld(e.target.value)}
+              >
+                <MenuItem value="">Not in this cluster, or not sure</MenuItem>
+                {candidates.map(o => (
+                  <MenuItem key={`${o.namespace}/${o.name}`} value={`${o.namespace}/${o.name}`}>
+                    {o.namespace}/{o.name}
+                  </MenuItem>
+                ))}
+              </TextField>
+              {rows.map(r => (
+                <Stack key={r.i} direction="row" spacing={2} alignItems="center">
+                  <Box sx={{ flexGrow: 1 }}>
+                    <Typography variant="body2">{ruleText(r.rule)}</Typography>
+                    <Typography variant="body2" color={r.problem && !r.here ? 'error' : 'text.secondary'}>
+                      {r.here ? `This cluster's own rule is used instead: ${r.here.service}` : r.problem ?? `becomes ${r.as?.service}`}
+                    </Typography>
+                  </Box>
+                  {!r.here && (
+                    <TextField
+                      select
+                      size="small"
+                      sx={{ minWidth: 210 }}
+                      label={r.rule.hostname ?? 'Everything else'}
+                      value={r.choice ?? ''}
+                      disabled={!!step}
+                      onChange={e => setChoices({ ...choices, [r.i]: e.target.value as Choice })}
+                    >
+                      {r.as && <MenuItem value="import">Add it here</MenuItem>}
+                      <MenuItem value="leave">Leave it as it is</MenuItem>
+                      <MenuItem value="remove">Remove it</MenuItem>
+                    </TextField>
+                  )}
+                </Stack>
+              ))}
+              {rows.some(r => !r.as && !r.here) && (
+                <Typography variant="body2" color="text.secondary">
+                  A rule in red may stop working for some visitors as soon as our tunnel joins, and for all of them when the old
+                  one is stopped.
+                </Typography>
+              )}
+            </>
+          )}
+          {step && <Alert severity="info">{step}…</Alert>}
+          {done && (
+            <Alert severity="success">
+              {own
+                ? `${tunnel?.name} is managed here now, with its routes.`
+                : `Our tunnel is connected to ${tunnel?.name} with its routes. Check your hostnames, then stop the old tunnel at the top of this page.`}
+            </Alert>
+          )}
+          {error && <Alert severity="error">{error}</Alert>}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={props.onClose} disabled={!!step}>
+          {done ? 'Close' : 'Cancel'}
+        </Button>
+        {!done && (
+          <Button variant="contained" color="success" disabled={!ready || !!step} onClick={go}>
+            {undecided ? `Choose for ${undecided} more` : 'Take it over'}
+          </Button>
+        )}
+      </DialogActions>
+    </Dialog>
   );
 }
 
@@ -747,6 +1111,8 @@ function IsolationCard(props: { routes: TunnelRoute[] | null; connector: Deploym
                       ? s.id === 'tunnel'
                         ? 'Set by an older install: it blocks hostnames of most app namespaces.'
                         : 'Set by an older install.'
+                      : s.id === 'tunnel' && props.connector && !props.connector.ours
+                      ? 'Covers only the manager: the cloudflared here is your own.'
                       : s.on
                       ? s.allows
                       : `When on: ${s.allows}`}
@@ -778,6 +1144,8 @@ function TunnelPage() {
   const [connector, setConnector] = useState<DeploymentState | null>(null);
   const [routes, setRoutes] = useState<TunnelRoute[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [others, setOthers] = useState<OtherTunnel[]>([]);
+  const [taking, setTaking] = useState<{ accountId: string; tunnelId: string } | null>(null);
 
   const refresh = useCallback(() => {
     getStatus(request).then(
@@ -789,6 +1157,7 @@ function TunnelPage() {
     );
     getConnector(request).then(setConnector, () => setConnector(null));
     listRoutes(request).then(setRoutes, () => setRoutes([]));
+    listOtherTunnels(request).then(setOthers, () => setOthers([]));
   }, []);
 
   useEffect(() => {
@@ -805,9 +1174,22 @@ function TunnelPage() {
           <Alert severity="error">{problem}</Alert>
         </SectionBox>
       )}
-      <TunnelCard status={status} connector={connector} onChanged={refresh} />
-      {status && <ConfigCard key={`${status.settings.accountId}/${status.settings.tunnelId}/${status.settings.tunnelName}`} status={status} onSaved={refresh} />}
+      <TunnelCard status={status} connector={connector} others={others} onChanged={refresh} />
+      {status && <ConfigCard key={`${status.settings.accountId}/${status.settings.tunnelId}/${status.settings.tunnelName}`} status={status} connector={connector} onSaved={refresh} onTakeOver={(accountId, tunnelId) => setTaking({ accountId, tunnelId })} />}
       {status && <RulesCard routes={routes} status={status} onChanged={refresh} />}
+      {status && <DifferencesCard status={status} routes={routes} connector={connector} others={others} onChanged={refresh} />}
+      {taking && (
+        <TakeOverDialog
+          {...taking}
+          connector={connector}
+          routes={routes ?? []}
+          others={others}
+          onClose={() => {
+            setTaking(null);
+            refresh();
+          }}
+        />
+      )}
       <IsolationCard routes={routes} connector={connector} />
     </>
   );

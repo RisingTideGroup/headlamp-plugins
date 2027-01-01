@@ -1,13 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { reconcile, TakeoverRefused } from '../src/reconcile.ts'
+import { LocallyManaged, reconcile, TakeoverRefused } from '../src/reconcile.ts'
 import { makeCloudflare, type Cloudflare } from '../src/cloudflare.ts'
 import { makeKube, type Kube } from '../src/kube.ts'
-import { MANAGED_COMMENT, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
+import { MANAGED_COMMENT, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
 
-function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null }) {
+function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null; local?: boolean; starts?: number[] }) {
   const state = {
-    tunnel: opts.tunnel ? { id: 't1', name: 'dev-cluster' } : null as null | { id: string; name: string },
+    tunnel: (opts.tunnel ? { id: 't1', name: 'dev-cluster', config_src: opts.local ? 'local' : 'cloudflare' } : null) as null | { id: string; name: string; config_src?: string },
+    base: null as Base | null,
+    previous: [] as string[],
     ingress: [...(opts.ingress ?? [])] as IngressRule[],
     dns: [...(opts.dns ?? [])],
     secret: null as string | null,
@@ -26,18 +28,22 @@ function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[];
     async recordsByName(_z: string, n: string) { return state.dns.filter((d) => d.name === n) },
     async recordsPointingAt(_z: string, t: string) { return state.dns.filter((d) => d.content === t) },
     async createCname(z: string, name: string, t: string) { state.writes.push(`create ${name}`); state.dns.push({ id: name, zoneId: z, name, type: 'CNAME', content: t, comment: MANAGED_COMMENT }) },
+    async connectorStarts() { return opts.starts ?? [] },
+    async pointRecord(_z: string, id: string, t: string) { state.writes.push(`point ${id}`); state.dns = state.dns.map((d) => (d.id === id ? { ...d, content: t, comment: MANAGED_COMMENT } : d)) },
     async deleteRecord(_z: string, id: string) { state.writes.push(`delete ${id}`); state.dns = state.dns.filter((d) => d.id !== id) },
   } as unknown as Cloudflare
   const kube = {
     async listRoutes() { return opts.routes },
     async setStatus(n: string, s: RouteStatus) { state.statuses[n] = s },
     async ownedTunnelId() { return state.owned },
-    async ensureTokenSecret(_n: string, t: string, id: string) { if (state.secret === t && state.owned === id) return false; state.secret = t; state.owned = id; state.writes.push('secret'); return true },
+    async tunnelState() { return { tunnelId: state.owned, base: state.base, previous: state.previous, since: 1e9 } },
+    async saveBase(_n: string, b: Base) { state.base = b },
+    async ensureTokenSecret(_n: string, t: string, id: string) { if (state.secret === t && state.owned === id) return false; if (state.owned && state.owned !== id) { state.previous.push(state.owned); state.base = null } state.secret = t; state.owned = id; state.writes.push('secret'); return true },
   } as unknown as Kube
   return { cf, kube, state }
 }
 
-const CFG = { accountId: 'a'.repeat(32), tunnelId: '', tunnelName: 'dev-cluster', zones: ['example.org'], adopt: false, tokenSecretName: 'cloudflared-token' }
+const CFG = { accountId: 'a'.repeat(32), tunnelId: '', tunnelName: 'dev-cluster', zones: ['example.org'], adopt: '' as const, tokenSecretName: 'cloudflared-token' }
 const ROUTES: RouteSpec[] = [
   { name: 'portal', hostname: 'portal.example.org', service: 'http://portal.apps.svc.cluster.local:3000' },
   { name: 'proxy', hostname: '*.example.org', service: 'http://proxy.apps.svc.cluster.local:8080' },
@@ -98,7 +104,7 @@ test('TUNNEL_ADOPT=replace takes such a tunnel over; afterwards it is owned', as
     routes: ROUTES,
     ingress: [{ hostname: 'app.easypanel.example', service: 'http://app:80' }, { service: 'http_status:404' }],
   })
-  await reconcile({ ...CFG, adopt: true }, cf, kube)
+  await reconcile({ ...CFG, adopt: 'replace' }, cf, kube)
   assert.equal(state.owned, 't1')
   assert.ok(!state.ingress.some((i) => i.hostname === 'app.easypanel.example'))
   await reconcile(CFG, cf, kube) // owned now: no adopt flag needed
@@ -154,4 +160,97 @@ test('kube client: creates the token Secret, updates it on change, leaves it whe
   assert.equal(Buffer.from(stored!.data.token!, 'base64').toString(), 'b')
   assert.equal(stored!.metadata.annotations!['tunnel.risingtidegroup.github.io/tunnel-id'], 't1')
   assert.equal(await kube.ownedTunnelId('cloudflared-token'), 't1')
+})
+
+test('kube client: a token Secret made by somebody else is never written', async () => {
+  const calls: string[] = []
+  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (_url, init) => {
+    calls.push(init.method!)
+    return new Response(JSON.stringify({ metadata: { resourceVersion: '1', labels: { app: 'theirs' } }, data: { token: 'eA==' } }))
+  }, () => 'sa-token')
+  assert.equal((await kube.tunnelState('cloudflared-token')).notOurs, true)
+  await assert.rejects(kube.ensureTokenSecret('cloudflared-token', 'a', 't1', true), /not created by this manager/)
+  assert.ok(calls.every((m) => m === 'GET'))
+
+  const { cf, kube: fake, state } = fakes({ tunnel: true, owned: null, routes: [], ingress: OLD })
+  await assert.rejects(reconcile({ ...CFG, adopt: 'keep' }, cf, { ...fake, tunnelState: async () => ({ notOurs: true, tunnelId: null, base: null, previous: [], since: 0 }) }), /TOKEN_SECRET_NAME/)
+  assert.deepEqual(state.writes, [])
+})
+
+test('kube client: a kept tunnel is marked so that an older manager refuses it', async () => {
+  let stored: unknown = null
+  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (_url, init) => {
+    if (init.body) stored = JSON.parse(String(init.body))
+    return stored ? new Response(JSON.stringify(stored)) : new Response('{}', { status: 404 })
+  }, () => 'sa-token')
+  const mark = () => (stored as { metadata: { annotations: Record<string, string> } }).metadata.annotations['tunnel.risingtidegroup.github.io/tunnel-id']
+  assert.equal(await kube.ensureTokenSecret('s', 'a', 't1', true), true)
+  assert.equal(mark(), 'keep:t1')
+  assert.equal(await kube.ownedTunnelId('s'), 't1')
+  assert.equal(await kube.ensureTokenSecret('s', 'a', 't1'), false)
+  assert.equal(await kube.ensureTokenSecret('s', 'b', 't1'), true)
+  assert.equal(mark(), 'keep:t1')
+  assert.equal(await kube.ensureTokenSecret('s', 'c', 't2'), true)
+  assert.equal(mark(), 't2')
+  assert.deepEqual((await kube.tunnelState('s')).previous, ['t1'])
+})
+
+const OLD = [
+  { hostname: 'app.example.org', service: 'http://web:80', originRequest: { noTLSVerify: true } },
+  { service: 'http_status:404' },
+]
+
+test('TUNNEL_ADOPT=keep: the routes stay as they are and are reported, pass after pass', async () => {
+  const { cf, kube, state } = fakes({ tunnel: true, owned: null, routes: [], ingress: OLD })
+  for (let i = 0; i < 2; i++) {
+    const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
+    assert.deepEqual(state.ingress, OLD)
+    assert.deepEqual(r.differences.map((d) => [d.kind, d.key]), [['unknown', 'app.example.org ']])
+  }
+  assert.ok(!state.writes.includes('putIngress'))
+  await reconcile(CFG, cf, kube, undefined, { useCluster: 'app.example.org ' })
+  assert.deepEqual(state.ingress, [{ service: 'http_status:404' }], 'removed once somebody says so')
+})
+
+test('a tunnel whose routes are in a file is refused, whatever the settings say', async () => {
+  const { cf, kube, state } = fakes({ tunnel: true, owned: null, routes: ROUTES, local: true })
+  await assert.rejects(reconcile({ ...CFG, adopt: 'replace' }, cf, kube), LocallyManaged)
+  assert.deepEqual(state.writes, [])
+})
+
+test('the first pass after an upgrade takes what is there for our own, as the last version left it', async () => {
+  const { cf, kube, state } = fakes({ tunnel: true, routes: [ROUTES[0]!], ingress: [...OLD] })
+  const r = await reconcile(CFG, cf, kube)
+  assert.deepEqual(state.ingress.map((i) => i.hostname ?? '*'), ['portal.example.org', '*'])
+  assert.deepEqual(r.differences, [])
+})
+
+test('changing tunnels: DNS follows only once a new connector of ours is on the new tunnel', async () => {
+  const starts: number[] = [1]
+  const { cf, kube, state } = fakes({
+    tunnel: true, owned: 't0', routes: [ROUTES[0]!], ingress: OLD, starts,
+    dns: [
+      { id: 'mine', zoneId: 'z1', name: 'portal.example.org', type: 'CNAME', content: 't0.cfargotunnel.com', comment: MANAGED_COMMENT },
+    ],
+  })
+  const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
+  assert.deepEqual(r.waiting, ['portal.example.org'])
+  assert.equal(r.statuses.portal!.state, 'Ready')
+  assert.equal(state.dns[0]!.content, 't0.cfargotunnel.com')
+  starts.push(1e9)
+  const r2 = await reconcile(CFG, cf, kube)
+  assert.deepEqual(r2.waiting, [])
+  assert.equal(state.dns[0]!.content, 't1.cfargotunnel.com')
+})
+
+test("a hostname on somebody else's CNAME is pointed here only when asked", async () => {
+  const { cf, kube, state } = fakes({
+    tunnel: true, routes: [ROUTES[0]!],
+    dns: [{ id: 'hand', zoneId: 'z1', name: 'portal.example.org', type: 'CNAME', content: 'other.cfargotunnel.com' }],
+  })
+  const r = await reconcile(CFG, cf, kube)
+  assert.deepEqual(r.elsewhere, [{ route: 'portal', hostname: 'portal.example.org', content: 'other.cfargotunnel.com' }])
+  const r2 = await reconcile(CFG, cf, kube, undefined, { pointHere: 'portal.example.org' })
+  assert.equal(r2.statuses.portal!.state, 'Ready')
+  assert.equal(state.dns[0]!.content, 't1.cfargotunnel.com')
 })

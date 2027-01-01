@@ -12,7 +12,7 @@
 import { createServer } from 'node:http'
 import { makeCloudflare } from './cloudflare.ts'
 import { inClusterConfig, makeKube, type KubeConfig } from './kube.ts'
-import { reconcile } from './reconcile.ts'
+import { reconcile, type Fix } from './reconcile.ts'
 import { makeHandler, type LastPass } from './server.ts'
 import { parseSettings } from './settings.ts'
 
@@ -32,7 +32,9 @@ const everyMs = Math.max(10, Number(process.env.RECONCILE_SECONDS) || 30) * 1000
 let last: LastPass | null = null
 let lastProblem = ''
 
-async function onePass(): Promise<void> {
+const NONE = { differences: [], waiting: [], elsewhere: [] }
+
+async function onePass(fix: Fix = {}): Promise<void> {
   const at = new Date().toISOString()
   try {
     const parsed = parseSettings(await kube.readSettings())
@@ -42,26 +44,28 @@ async function onePass(): Promise<void> {
       const why = `not configured: missing ${missing.join(', ')}`
       if (why !== lastProblem) log(why)
       lastProblem = why
-      last = { at, ok: false, error: why, tunnel: null, zones: [], routes: 0 }
+      last = { at, ok: false, error: why, tunnel: null, zones: [], routes: 0, ...NONE }
       return
     }
     const cf = makeCloudflare({ token, accountId: parsed.settings.accountId })
-    const r = await reconcile({ ...parsed.settings, tokenSecretName }, cf, kube, log)
+    const r = await reconcile({ ...parsed.settings, tokenSecretName }, cf, kube, log, fix)
     for (const [name, s] of Object.entries(r.statuses)) if (s.state !== 'Ready') log(`route ${name}: ${s.state} — ${s.message}`)
     lastProblem = ''
-    last = { at, ok: true, error: '', tunnel: r.tunnel, zones: r.zones, routes: Object.keys(r.statuses).length }
+    last = { at, ok: true, error: '', tunnel: r.tunnel, zones: r.zones, routes: Object.keys(r.statuses).length, differences: r.differences, waiting: r.waiting, elsewhere: r.elsewhere }
+    // A hostname is between two tunnels: look again soon rather than in half a minute.
+    if (r.waiting.length) setTimeout(() => void pass(), 5_000)
   } catch (e) {
     const why = (e as Error).message
     if (why !== lastProblem) log(`reconcile failed: ${why}`)
     lastProblem = why
-    last = { at, ok: false, error: why, tunnel: last?.tunnel ?? null, zones: last?.zones ?? [], routes: last?.routes ?? 0 }
+    last = { at, ok: false, error: why, tunnel: last?.tunnel ?? null, zones: last?.zones ?? [], routes: last?.routes ?? 0, ...NONE }
   }
 }
 
 // One pass at a time: a kick during a pass waits for it, then runs a fresh one.
 let running: Promise<void> = Promise.resolve()
-function pass(): Promise<void> {
-  running = running.then(onePass, onePass)
+function pass(fix?: Fix): Promise<void> {
+  running = running.then(() => onePass(fix))
   return running
 }
 

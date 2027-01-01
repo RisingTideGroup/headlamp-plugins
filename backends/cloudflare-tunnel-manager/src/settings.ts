@@ -7,8 +7,8 @@
 //   TUNNEL_ID              use this existing tunnel …
 //   TUNNEL_NAME            … or find/create the tunnel with this name (one of the two is required)
 //   TUNNEL_ZONES           optional comma-separated allowlist; empty = every zone the token can see
-//   TUNNEL_ADOPT           "replace": allowed to take over a tunnel that already has routes
-//                          (its existing routes are REPLACED by this cluster's)
+//   TUNNEL_ADOPT           allowed to take over a tunnel that already has routes: "keep" leaves
+//                          them as they are and reports them; "replace" deletes them
 //
 // The API token is not here: it is Secret `cloudflare-api`, key CLOUDFLARE_API_TOKEN.
 
@@ -21,7 +21,7 @@ export interface Settings {
   tunnelId: string
   tunnelName: string
   zones: string[]
-  adopt: boolean
+  adopt: '' | 'keep' | 'replace'
 }
 
 export type ParsedSettings = { ok: true; settings: Settings } | { ok: false; missing: string[]; settings: Settings }
@@ -38,7 +38,7 @@ export function parseSettings(data: Record<string, string | undefined> | null): 
     tunnelId: (d.TUNNEL_ID ?? '').trim().toLowerCase(),
     tunnelName: (d.TUNNEL_NAME ?? '').trim(),
     zones: (d.TUNNEL_ZONES ?? '').split(',').map((z) => z.trim().toLowerCase()).filter(Boolean),
-    adopt: (d.TUNNEL_ADOPT ?? '').trim() === 'replace',
+    adopt: (['keep', 'replace'] as const).find((a) => a === (d.TUNNEL_ADOPT ?? '').trim()) ?? '',
   }
   const missing: string[] = []
   if (!settings.accountId) missing.push('CLOUDFLARE_ACCOUNT_ID')
@@ -53,4 +53,8 @@ export function parseSettings(data: Record<string, string | undefined> | null): 
 
 export function isAccountId(s: string): boolean {
   return ACCOUNT_RE.test(s)
+}
+
+export function isTunnelId(s: string): boolean {
+  return TUNNEL_ID_RE.test(s)
 }

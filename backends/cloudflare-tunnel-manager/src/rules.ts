@@ -8,10 +8,12 @@ export interface RouteSpec {
   hostname: string
   service: string
   path?: string
+  /** Cloudflare's per-route settings (noTLSVerify, httpHostHeader, access, …), passed on as they are. */
+  originRequest?: Record<string, unknown>
 }
 
 const HOST_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
-const SERVICE_RE = /^https?:\/\/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:\d{1,5}$/
+const SERVICE_RE = /^(https?|tcp|ssh|rdp|smb):\/\/[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:\d{1,5}$/
 
 /** The Kubernetes API server's own Service: never published, whoever writes the route. */
 const API_SERVER_RE = /^https?:\/\/kubernetes\.default\.svc\.cluster\.local:/
@@ -30,7 +32,7 @@ export function validateRoute(r: RouteSpec, zones: string[]): string | null {
   if (!HOST_RE.test(r.hostname)) return `hostname "${r.hostname}" is not a valid DNS name`
   if (!zoneFor(r.hostname, zones)) return `hostname "${r.hostname}" is not in an allowed zone (${zones.join(', ')})`
   if (r.service !== 'http_status:404' && !SERVICE_RE.test(r.service)) {
-    return `service "${r.service}" must be http(s)://<service>.<namespace>.svc.cluster.local:<port>`
+    return `service "${r.service}" must be http(s), tcp, ssh, rdp or smb://<service>.<namespace>.svc.cluster.local:<port>`
   }
   if (API_SERVER_RE.test(r.service)) return 'the Kubernetes API server cannot be published'
   if (r.path !== undefined && r.path !== '' && (r.path.length > 200 || /[\s]/.test(r.path))) {
