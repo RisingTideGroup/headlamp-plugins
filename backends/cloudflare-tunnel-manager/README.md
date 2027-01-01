@@ -40,6 +40,14 @@ It also serves a small API for the Headlamp plugin (status, and the accounts, tu
 the token can see, because api.cloudflare.com does not answer browsers); see `src/server.ts`.
 The plugin reaches it only through the Kubernetes API server's service proxy.
 
+**Logs to a collector** (off until set on the page; `src/logs.ts`): its own actions (`hostname.added`,
+`hostname.removed`, `dns.created`, `tunnel.failed`, `hostnames.missing`, `pass.failed`, …) and the lines of
+every `cloudflared` in its namespace, as JSON lists over HTTPS with an API key, in the fields that
+[LogBook](https://github.com/RisingTideGroup/logbook) knows. A problem is sent when it starts, changes and ends
+(`….resolved`), not on every pass. Each event has a stable id, so a repeat is recognised. While the collector
+cannot be reached, the newest 5,000 events wait in memory. Never sent: `cloudflared`'s debug lines, which hold
+request headers, and the query strings of addresses.
+
 Safety:
 - **Services are cluster-internal only** (`http(s)`, `tcp`, `ssh`, `rdp` or `smb://<svc>.<ns>.svc.cluster.local:<port>` or
   `http_status:404`), checked by the CRD and again here.
@@ -47,7 +55,7 @@ Safety:
   only records with that comment that point at one of its tunnels. A hand-built record is never
   modified or removed, unless somebody picks **Point it at …** or moves a hostname whose rule is managed here.
 - **Credentials:** the Cloudflare API token lives in Secret `cloudflare-api` and is used only
-  by this process; its RBAC is limited to reading routes, writing their status, and one Secret.
+  by this process; its RBAC is limited to reading routes, writing their status, one Secret, and reading the logs of the pods in its namespace.
 
 ```bash
 npm test        # planning, reconcile and client tests — no network
@@ -63,6 +71,8 @@ Settings (written by the Headlamp plugin, or by kubectl; `src/settings.ts`):
 | same | `TUNNELS` | JSON list: `{"id": "<tunnel id>"}` or `{"name": "<found or created>"}`, plus `"run": true` where a `cloudflared` of this stack may serve it. The first is the default |
 | same | `TUNNEL_ID` or `TUNNEL_NAME` | Without `TUNNELS`: a list of one, with `"run": true` |
 | same | `TUNNEL_ZONES` | Optional allowlist; empty = every zone the token can see |
+| Secret `cloudflare-api` | `LOGS` | Optional log collector: `{"url": "https://…", "key": "<API key>"}` |
+| ConfigMap `cloudflare-tunnel-settings` | `LOG_CLOUDFLARED` | `cloudflared`'s lines to send: `all` (default), `problems` or `off` |
 | Deployment env | `TOKEN_SECRET_NAME`, `RECONCILE_SECONDS`, `PORT` | Defaults `cloudflared-token`, `30`, `8080` |
 
 - **Manifests:** [`deploy/cloudflare-tunnel-manager.yaml`](../../deploy/cloudflare-tunnel-manager.yaml),

@@ -30,8 +30,10 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { ReactNode, useCallback, useEffect, useState } from 'react';
 import {
+  badAddress,
   CfTunnel,
   checkRule,
+  CloudflaredLines,
   Connector,
   connectorState,
   createRule,
@@ -55,6 +57,7 @@ import {
   listServices,
   listTunnels,
   listZones,
+  LogState,
   ManagerStatus,
   Missing,
   moveHostname,
@@ -65,6 +68,8 @@ import {
   reconcileNow,
   restoreRules,
   RuleInput,
+  saveLogLines,
+  saveLogTarget,
   saveSettings,
   saveToken,
   scaleConnector,
@@ -72,6 +77,8 @@ import {
   serviceUrl,
   splitHostname,
   startHere,
+  stopLogs,
+  testLogs,
   toRule,
   TunnelResult,
   TunnelRoute,
@@ -392,6 +399,102 @@ function ConfigCard(props: { status: ManagerStatus; onSaved: () => void }) {
             {busy ? 'Saving…' : 'Save account'}
           </Button>
         </Box>
+      </Stack>
+    </SectionBox>
+  );
+}
+
+// --- Logs: to a collector such as LogBook -------------------------------------------------------
+
+function LogsCard({ logs, d }: { logs: LogState; d: Data }) {
+  const [url, setUrl] = useState(logs.url ?? '');
+  const [key, setKey] = useState('');
+  const [lines, setLines] = useState<CloudflaredLines>(logs.cloudflared);
+  const [notice, setNotice] = useState<string | null>(null);
+  const { busy, act, alert } = useAction(d.refresh);
+  const moved = url.trim() !== (logs.url ?? '');
+  const bad = url.trim() ? badAddress(url.trim()) : null;
+  const canSave = !!url.trim() && !bad && (moved || key.trim() ? !!key.trim() : lines !== logs.cloudflared);
+
+  const test = async () => {
+    const { dropped } = await testLogs(request);
+    setNotice(
+      dropped.includes('message')
+        ? 'The test event arrived, without its message: the collector does not keep that. In LogBook, add "message" under Extra fields to keep on the source.'
+        : 'The test event arrived.'
+    );
+  };
+  const run = (what: () => Promise<unknown>, question?: string) => {
+    setNotice(null);
+    return act(what, question);
+  };
+  const save = () =>
+    run(async () => {
+      if (key.trim()) await saveLogTarget(request, url, key);
+      if (lines !== logs.cloudflared) await saveLogLines(request, lines);
+      setKey('');
+      await test();
+    });
+
+  return (
+    <SectionBox title="Logs">
+      <Stack spacing={2}>
+        <Typography variant="body2" color="text.secondary">
+          Sends what the manager does here, and the log of this stack's cloudflared, to a log collector such as LogBook.
+          {logs.url
+            ? ` On. ${logs.lastSentAt ? `Last sent ${new Date(logs.lastSentAt).toLocaleString()}.` : 'Nothing sent yet.'}${logs.waiting ? ` ${logs.waiting} waiting.` : ''}`
+            : ' Off.'}
+        </Typography>
+        <TextField
+          label="Address"
+          size="small"
+          fullWidth
+          value={url}
+          placeholder="https://logbook.example.com/v1/ingest/<source id>"
+          error={!!bad}
+          helperText={bad ? `${cap(bad)}.` : 'In LogBook: add a source with the channel JSON over HTTPS, and copy the address from its page.'}
+          onChange={e => setUrl(e.target.value)}
+        />
+        <Stack direction={{ xs: 'column', md: 'row' }} spacing={2}>
+          <TextField
+            label="API key"
+            type="password"
+            autoComplete="off"
+            size="small"
+            fullWidth
+            value={key}
+            placeholder={logs.url && !moved ? 'Saved (hidden). Enter a new key to replace it.' : ''}
+            helperText={logs.url && moved ? 'A new address needs its key again.' : 'Needs only the logs:write scope. Never shown again.'}
+            onChange={e => setKey(e.target.value)}
+          />
+          <TextField select label="From cloudflared" size="small" fullWidth value={lines} helperText="Debug lines are never sent: they hold request headers." onChange={e => setLines(e.target.value as CloudflaredLines)}>
+            <MenuItem value="all">Everything</MenuItem>
+            <MenuItem value="problems">Warnings and errors</MenuItem>
+            <MenuItem value="off">Nothing</MenuItem>
+          </TextField>
+        </Stack>
+        {logs.error && <Alert severity="warning">{cap(logs.error)}</Alert>}
+        {alert}
+        {notice && (
+          <Alert severity="success" onClose={() => setNotice(null)}>
+            {notice}
+          </Alert>
+        )}
+        <Stack direction="row" spacing={1}>
+          <Button variant="contained" color="success" disabled={!canSave || busy} onClick={() => void save()}>
+            {busy ? 'Working…' : 'Save'}
+          </Button>
+          <Button variant="outlined" disabled={!logs.url || busy} onClick={() => void run(test)}>
+            Send test
+          </Button>
+          <Button
+            color="error"
+            disabled={(!logs.url && !logs.error) || busy}
+            onClick={() => void run(() => stopLogs(request).then(() => (setUrl(''), setKey(''))), 'Stop sending logs, and forget the address and its key?')}
+          >
+            Turn off
+          </Button>
+        </Stack>
       </Stack>
     </SectionBox>
   );
@@ -1108,6 +1211,7 @@ function TunnelPage() {
                 <TunnelsCard d={d} onCompare={setComparing} />
                 <DifferencesCard d={d} />
                 <ConfigCard key={d.status.settings.accountId} status={d.status} onSaved={() => void refresh()} />
+                {d.status.logs && <LogsCard logs={d.status.logs} d={d} />}
               </>
             )}
             {comparing !== null && <CompareDialog d={d} first={comparing} onClose={() => setComparing(null)} />}

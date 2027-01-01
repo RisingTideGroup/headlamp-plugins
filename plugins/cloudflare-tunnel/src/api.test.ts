@@ -20,6 +20,7 @@ import {
   Request,
   restoreRules,
   routeName,
+  saveLogTarget,
   saveSettings,
   saveToken,
   scaleConnector,
@@ -27,6 +28,8 @@ import {
   settingsData,
   splitHostname,
   startHere,
+  stopLogs,
+  testLogs,
   throughTunnel,
   toRoute,
   toRule,
@@ -349,5 +352,26 @@ describe('hostnames that vanished from the cluster', () => {
     expect(calls).toHaveLength(2);
     expect(new URLSearchParams(calls[1].path.split('?')[1]).getAll('drop')).toEqual(['h100.example.org ^/a+b']);
     expect(calls[1].init!.method).toBe('POST');
+  });
+});
+
+describe('log collector', () => {
+  const secret = '/api/v1/namespaces/cloudflare-tunnel/secrets/cloudflare-api';
+  it('writes address and key as one value, next to the Cloudflare token, and never reads them', async () => {
+    const { request, calls, body } = fake();
+    await saveLogTarget(request, ' https://logs.example.org/v1/ingest/1 ', ' lbk_x ');
+    await stopLogs(request);
+    expect(calls.map(c => `${c.init?.method} ${c.path}`)).toEqual([`PATCH ${secret}`, `PATCH ${secret}`]);
+    expect(body(0)).toEqual({ stringData: { LOGS: '{"url":"https://logs.example.org/v1/ingest/1","key":"lbk_x"}' } });
+    expect(body(1)).toEqual({ data: { LOGS: null } });
+    await expect(saveLogTarget(request, 'https://logs.example.org', ' ')).rejects.toThrow(/key/);
+    await expect(saveLogTarget(request, 'http://logs.example.org', 'k')).rejects.toThrow(/https/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('says what the collector answered', async () => {
+    const at = '/api/v1/namespaces/cloudflare-tunnel/services/http:cloudflare-tunnel-manager:http/proxy/api/logs/test';
+    await expect(testLogs(fake({ [at]: { ok: false, message: 'answered 401', dropped: [] } }).request)).rejects.toThrow('answered 401');
+    expect(await testLogs(fake({ [at]: { ok: true, message: '', dropped: ['message'] } }).request)).toEqual({ dropped: ['message'] });
   });
 });

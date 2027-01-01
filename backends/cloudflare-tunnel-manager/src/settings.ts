@@ -14,11 +14,17 @@
 // The routes a tunnel already has always stay as they are. (TUNNEL_ADOPT=keep says so to managers
 // from before this was the only way; it is not read any more.)
 //
-// The API token is not here: it is Secret `cloudflare-api`, key CLOUDFLARE_API_TOKEN.
+//   LOG_CLOUDFLARED        which lines of cloudflared's log go to the log collector: all (default),
+//                          problems or off
+//
+// The API token is not here: it is Secret `cloudflare-api`, key CLOUDFLARE_API_TOKEN. Beside it, key
+// LOGS is the log collector, {"url": "https://…", "key": "<its API key>"}: one value, so that
+// whoever may write it but not read it cannot have the saved key sent to another address.
 
 export const SETTINGS_CONFIGMAP = 'cloudflare-tunnel-settings'
 export const API_SECRET = 'cloudflare-api'
 export const API_SECRET_KEY = 'CLOUDFLARE_API_TOKEN'
+export const LOGS_KEY = 'LOGS'
 
 export interface TunnelRef {
   /** Empty: the tunnel is found, or created, by name. */
@@ -99,4 +105,28 @@ export function isAccountId(s: string): boolean {
 
 export function isTunnelId(s: string): boolean {
   return TUNNEL_ID_RE.test(s)
+}
+
+/** Which of cloudflared's lines are sent. */
+export type CloudflaredLines = 'all' | 'problems' | 'off'
+export interface LogState {
+  /** null: off. Never the key. */
+  url: string | null
+  cloudflared: CloudflaredLines
+  lastSentAt: string | null
+  error: string
+  waiting: number
+}
+
+/** Why this address cannot be used, or null. Plain http only inside the cluster: the key goes with every request. */
+export function badAddress(text: string): string | null {
+  let u: URL
+  try {
+    u = new URL(text)
+  } catch {
+    return 'the address is not a URL'
+  }
+  if (u.username || u.password) return 'the address must not contain a password'
+  if (u.protocol === 'https:' || (u.protocol === 'http:' && /\.svc(\.cluster\.local)?$/.test(u.hostname))) return null
+  return 'the address must start with https://'
 }

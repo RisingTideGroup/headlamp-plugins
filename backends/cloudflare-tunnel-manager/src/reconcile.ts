@@ -19,6 +19,7 @@
 import type { Cloudflare, Named, Tunnel } from './cloudflare.ts'
 import { tokenKey, type Kube, type Missing } from './kube.ts'
 import { assignRoutes, MANAGED_COMMENT, planTunnel, ruleKey, ruleOf, ruleValue, sameIngress, zoneFor, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus, type TunnelResult } from './plan.ts'
+import type { Log } from './logs.ts'
 import type { Settings, TunnelRef } from './settings.ts'
 
 export interface ReconcileConfig extends Settings {
@@ -88,7 +89,7 @@ export async function reconcile(
   cfg: ReconcileConfig,
   cf: Cloudflare,
   kube: Kube,
-  log: (m: string) => void = () => {},
+  log: Log = () => {},
   fix: Fix = {},
   memory: Memory = newMemory(),
   now: number = Date.now(),
@@ -105,11 +106,13 @@ export async function reconcile(
   const allowed = cfg.zones.length ? visible.filter((z) => cfg.zones.includes(z.name)) : visible
   const zones = allowed.map((z) => z.name)
 
+  const about = (out: TunnelResult) => ({ resource_type: 'tunnel', resource_id: out.name || out.id })
+  const broken = (out: TunnelResult) => ({ action: 'tunnel.failed', outcome: 'failure', severity: 'error', ongoing: true, ...about(out) }) as const
   const work: Work[] = []
   for (const ref of cfg.tunnels) work.push(await open(ref))
   const failed = (w: Work, e: unknown) => {
     w.out.error = (e as Error).message
-    log(`tunnel ${w.out.name || w.out.id}: ${w.out.error}`)
+    log(`tunnel ${w.out.name || w.out.id}: ${w.out.error}`, broken(w.out))
   }
 
   /** Read one tunnel as it is, creating it if the settings name one that doesn't exist. */
@@ -121,7 +124,7 @@ export async function reconcile(
       if (!tunnel) {
         tunnel = await cf.createTunnel(ref.name)
         w.created = true
-        log(`created tunnel ${tunnel.name} (${tunnel.id})`)
+        log(`created tunnel ${tunnel.name} (${tunnel.id})`, { action: 'tunnel.created', resource_type: 'tunnel', resource_id: tunnel.name })
       }
       Object.assign(out, { id: tunnel.id, name: tunnel.name, status: tunnel.status ?? '' })
       if (tunnel.config_src === 'local') throw new LocallyManaged(tunnel)
@@ -132,7 +135,7 @@ export async function reconcile(
       out.connectors = await cf.connectors(tunnel.id).catch(() => null)
     } catch (e) {
       out.error = (e as Error).message
-      log(`tunnel ${out.name || out.id}: ${out.error}`)
+      log(`tunnel ${out.name || out.id}: ${out.error}`, broken(out))
     }
     return w
   }
@@ -164,7 +167,7 @@ export async function reconcile(
       if (!id || !keys.length) continue
       found[id] = keys
       w.out.missing = keys.map((key) => ({ key, rule: ruleOf(key, base[key]!) }))
-      if (!before.missing[id]) log(`tunnel ${w.out.name || id}: every TunnelRoute is gone; ${keys.length} rule(s) stay in Cloudflare until they are restored or removed in Headlamp`)
+      if (!before.missing[id]) log(`tunnel ${w.out.name || id}: every TunnelRoute is gone; ${keys.length} rule(s) stay in Cloudflare until they are restored or removed in Headlamp`, { action: 'hostnames.missing', outcome: 'failure', severity: 'error', ...about(w.out) })
     }
     return found
   }
@@ -196,7 +199,7 @@ export async function reconcile(
     const target = targetOf(id)
     if (w.ref.run) {
       const keep = !w.created && routedHostnames(w.current).length > 0
-      if (await kube.saveToken(secret, id, await cf.tunnelToken(id), keep)) log(`stored the token of tunnel ${out.name} (${id})`)
+      if (await kube.saveToken(secret, id, await cf.tunnelToken(id), keep)) log(`stored the token of tunnel ${out.name} (${id})`, { action: 'tunnel.token_stored', ...about(out) })
     }
     // Before anything else can fail: otherwise a later pass could take foreign rules for our own.
     await kube.saveBase(secret, id, w.base)
@@ -220,6 +223,13 @@ export async function reconcile(
     if (!sameIngress(w.current, plan.ingress)) {
       await cf.putIngress(id, plan.ingress)
       log(`tunnel ${out.name}: ${plan.ingress.length - 1} rule(s) written`)
+      const [was, is] = [baseOf(w.current), baseOf(plan.ingress)]
+      for (const k of new Set([...Object.keys(was), ...Object.keys(is)])) {
+        if (k === ' ' || was[k] === is[k]) continue
+        const change = was[k] === undefined ? 'added' : is[k] === undefined ? 'removed' : 'changed'
+        const to = is[k] === undefined ? '' : ` -> ${ruleOf(k, is[k]).service}`
+        log(`tunnel ${out.name}: ${change} ${k.trim()}${to}`, { action: `hostname.${change}`, resource_type: 'hostname', resource_id: k.trim() })
+      }
     }
     await kube.saveBase(secret, id, plan.base)
     out.differences = plan.differences
@@ -235,13 +245,13 @@ export async function reconcile(
       if (out.connectors && rules(w.current) === rules(plan.ingress)) {
         try {
           await cf.pointRecord(d.zoneId, d.id, target)
-          log(`DNS moved: ${d.name} -> ${target} (was ${was})`)
+          log(`DNS moved: ${d.name} -> ${target} (was ${was})`, { action: 'dns.moved', resource_type: 'hostname', resource_id: d.name })
           memory.moved.set(d.name, { from: was.split('.')[0]!, at: now })
           memory.asked.delete(d.name)
           continue
         } catch (e) {
           held.set(d.name, `DNS still points at ${from}, and could not be changed: ${(e as Error).message}`)
-          log(`DNS not moved: ${d.name}: ${(e as Error).message}`)
+          log(`DNS not moved: ${d.name}: ${(e as Error).message}`, { action: 'dns.move_failed', outcome: 'failure', severity: 'error', ongoing: true, resource_type: 'hostname', resource_id: d.name })
         }
       } else if (out.connectors) {
         again = true
@@ -253,11 +263,11 @@ export async function reconcile(
     }
     for (const c of plan.createDns) {
       await cf.createCname(c.zoneId, c.name, target)
-      log(`DNS created: ${c.name} -> ${target}`)
+      log(`DNS created: ${c.name} -> ${target}`, { action: 'dns.created', resource_type: 'hostname', resource_id: c.name })
     }
     for (const d of plan.deleteDns) {
       await cf.deleteRecord(d.zoneId, d.id)
-      log(`DNS deleted (no route any more): ${d.name}`)
+      log(`DNS deleted (no route any more): ${d.name}`, { action: 'dns.deleted', resource_type: 'hostname', resource_id: d.name })
     }
     for (const r of mine) {
       const s = plan.statuses[r.name]

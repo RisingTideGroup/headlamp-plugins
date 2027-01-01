@@ -14,9 +14,11 @@
 
 import type { Difference, IngressRule, RouteState, TunnelResult } from '../../../backends/cloudflare-tunnel-manager/src/plan.ts';
 import { validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
+import { badAddress, type CloudflaredLines, type LogState } from '../../../backends/cloudflare-tunnel-manager/src/settings.ts';
 import type { Cluster } from './network';
 
-export type { Difference, IngressRule, TunnelResult };
+export { badAddress };
+export type { CloudflaredLines, Difference, IngressRule, LogState, TunnelResult };
 
 /** One tunnel as it is in Cloudflare. */
 export interface TunnelRoutes {
@@ -68,6 +70,8 @@ export interface ManagerStatus {
     zones: string[];
     tunnels?: TunnelResult[];
   } | null;
+  /** Missing from a manager that is older than this page. */
+  logs?: LogState;
 }
 export interface TunnelRef {
   id: string;
@@ -218,6 +222,28 @@ export async function saveToken(r: Request, token: string): Promise<void> {
     },
     { stringData: { CLOUDFLARE_API_TOKEN: t } }
   );
+}
+
+/** The log collector. Address and key are one value, written together: a saved key never goes to a new address. */
+export async function saveLogTarget(r: Request, url: string, key: string): Promise<void> {
+  if (!key.trim()) throw new Error('Enter the API key.');
+  const bad = badAddress(url.trim());
+  if (bad) throw new Error(`Not saved: ${bad}.`);
+  await r(
+    `/api/v1/namespaces/${NAMESPACE}/secrets/${API_SECRET}`,
+    json('PATCH', { stringData: { LOGS: JSON.stringify({ url: url.trim(), key: key.trim() }) } }, 'application/merge-patch+json')
+  );
+}
+export const saveLogLines = (r: Request, lines: CloudflaredLines): Promise<unknown> =>
+  r(`/api/v1/namespaces/${NAMESPACE}/configmaps/${SETTINGS_CONFIGMAP}`, json('PATCH', { data: { LOG_CLOUDFLARED: lines } }, 'application/merge-patch+json'));
+export const stopLogs = (r: Request): Promise<unknown> =>
+  r(`/api/v1/namespaces/${NAMESPACE}/secrets/${API_SECRET}`, json('PATCH', { data: { LOGS: null } }, 'application/merge-patch+json'));
+
+/** Have the manager send one event. Throws with the collector's answer if it did not take it. */
+export async function testLogs(r: Request): Promise<{ dropped: string[] }> {
+  const a = await r(`${managerPath}/api/logs/test`, { method: 'POST' });
+  if (!a.ok) throw new Error(a.message);
+  return { dropped: a.dropped };
 }
 
 // --- every cloudflared in the cluster ---------------------------------------------------------
