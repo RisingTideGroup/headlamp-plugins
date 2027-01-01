@@ -1,7 +1,8 @@
-# cloudflared — the connector for the cluster's ONE Cloudflare Tunnel. Remotely managed:
+# cloudflared — the connector for one Cloudflare Tunnel, the first we run here; the Headlamp page
+# makes a Deployment like this one for any other. Remotely managed:
 # routes live on the tunnel in Cloudflare, and the pod carries only the tunnel token.
 #
-# Nobody sets either by hand: cloudflare-tunnel-manager (cloudflare-tunnel-manager.yaml) creates or adopts the
+# Nobody sets either by hand: cloudflare-tunnel-manager (cloudflare-tunnel-manager.yaml) finds or creates the
 # tunnel, writes its token into Secret cloudflared-token, and keeps its routes and DNS in step
 # with the TunnelRoute objects. Scale this Deployment to start (>= 1) or stop (0) the tunnel.
 # Until cloudflare-tunnel-manager has written the token, these pods wait in CreateContainerConfigError
@@ -39,6 +40,10 @@ spec:
             - name: TUNNEL_TOKEN
               valueFrom: { secretKeyRef: { name: cloudflared-token, key: token } }
           ports: [{ name: metrics, containerPort: 2000 }]
+          # Ready only once connected, so that a restart keeps the old pods until the new ones serve.
+          readinessProbe:
+            httpGet: { path: /ready, port: 2000 }
+            periodSeconds: 5
           livenessProbe:
             httpGet: { path: /ready, port: 2000 }
             initialDelaySeconds: 10

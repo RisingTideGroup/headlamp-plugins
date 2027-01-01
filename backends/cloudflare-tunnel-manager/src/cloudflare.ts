@@ -1,4 +1,4 @@
-// The Cloudflare API calls the manager makes, and nothing else. One account, one tunnel.
+// The Cloudflare API calls the manager makes, and nothing else. One account.
 // The API token (Account: Cloudflare Tunnel Edit; Zone: Zone Read, DNS Edit) is read from
 // its Secret per pass; it is never logged, never returned by the manager's own API and
 // never written anywhere. Outbound host: api.cloudflare.com only.
@@ -118,10 +118,10 @@ export function makeCloudflare(cfg: { token: string; accountId: string }, doFetc
       const now = await call<{ config?: Record<string, unknown> } | null>('GET', path)
       await call('PUT', path, { config: { ...now?.config, ingress } })
     },
-    /** When each connected cloudflared process started. */
-    async connectorStarts(id: string): Promise<number[]> {
-      const list = await call<{ run_at?: string; conns?: unknown[] }[] | null>('GET', `${acct}/cfd_tunnel/${encodeURIComponent(id)}/connections`)
-      return (list ?? []).filter((c) => (c.conns ?? []).length > 0).map((c) => Date.parse(c.run_at ?? '')).filter(Number.isFinite)
+    /** How many cloudflared processes are connected to the tunnel, anybody's. */
+    async connectors(id: string): Promise<number> {
+      const list = await call<{ conns?: unknown[] }[] | null>('GET', `${acct}/cfd_tunnel/${encodeURIComponent(id)}/connections`)
+      return (list ?? []).filter((c) => (c.conns ?? []).length > 0).length
     },
     async recordsByName(zoneId: string, name: string): Promise<DnsRecord[]> {
       const list = await call<Omit<DnsRecord, 'zoneId'>[]>(

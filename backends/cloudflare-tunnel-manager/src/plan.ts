@@ -3,7 +3,8 @@
 // status. No I/O here — main.ts does the calls; everything that decides is testable.
 //
 // Rules:
-//   - ONE tunnel per cluster. Every route goes through it.
+//   - Every route goes through one tunnel: the one it names, else the default. All routes of a
+//     hostname use the same one, because its DNS record can point at only one.
 //   - Order is decided here, never by creation time: exact hostnames before wildcards,
 //     longer names first, a route with a path before the same host without one, and a
 //     404 catch-all last. Rules already in Cloudflare keep their order. (A creation-order ingress lets a wildcard swallow every
@@ -17,7 +18,8 @@
 //     removed there, is left as it is and reported as a Difference; the page offers the fixes.
 //   - DNS ownership: a record is created only where none exists; an existing record is
 //     used only if it already points at THIS tunnel; anything else is a Conflict and left
-//     alone (hand-built records stay invisible to automation). Deletion touches only
+//     alone (hand-built records stay invisible to automation), unless the caller says it may
+//     move (a hostname changing tunnels). Deletion touches only
 //     records carrying the manager's comment AND pointing at this tunnel.
 
 import { validateRoute, zoneFor, type RouteSpec } from './rules.ts'
@@ -47,7 +49,8 @@ export interface Difference {
   route: string | null
 }
 
-export type RouteState = 'Ready' | 'Invalid' | 'Conflict'
+/** Waiting: nothing is wrong, but the hostname does not load through its tunnel yet. */
+export type RouteState = 'Ready' | 'Invalid' | 'Conflict' | 'Waiting'
 
 export interface RouteStatus {
   state: RouteState
@@ -68,15 +71,30 @@ export interface Plan {
   ingress: IngressRule[]
   base: Base
   differences: Difference[]
-  /** Our own records on a tunnel this cluster used before: to be pointed at this one. */
+  /** Existing records to be pointed at this tunnel. */
   moveDns: DnsRecord[]
-  /** Records somebody asked for (pointHere). */
-  takeDns: DnsRecord[]
   /** Routes whose hostname is a CNAME to somewhere else, which could be pointed here. */
   elsewhere: { route: string; hostname: string; content: string }[]
   createDns: { zoneId: string; name: string }[]
   deleteDns: DnsRecord[]
   statuses: Record<string, RouteStatus>
+}
+
+/** One managed tunnel after a pass. */
+export interface TunnelResult {
+  /** Empty if it could not be found or created. */
+  id: string
+  name: string
+  status: string
+  /** cloudflared processes connected to it, anybody's; null if Cloudflare didn't say. */
+  connectors: number | null
+  /** The key of its token in the token Secret, or null if it is not kept. */
+  tokenKey: string | null
+  error: string
+  differences: Difference[]
+  /** Hostnames whose DNS still points at another tunnel. */
+  waiting: string[]
+  elsewhere: Plan['elsewhere']
 }
 
 const CATCH_ALL: IngressRule = { service: 'http_status:404' }
@@ -125,6 +143,7 @@ export function mergeRules(
   ours: { route: string; rule: IngressRule }[],
   theirs: IngressRule[],
   base: Base,
+  hold: (hostname: string) => boolean = () => false,
 ): { ingress: IngressRule[]; base: Base; differences: Difference[] } {
   const wanted = new Map([...ours, { route: '', rule: CATCH_ALL }].map((o) => [ruleKey(o.rule), o]))
   const ingress: IngressRule[] = []
@@ -133,6 +152,10 @@ export function mergeRules(
   const seen = new Set<string>()
   const decide = (key: string, there: IngressRule | null) => {
     const our = wanted.get(key) ?? null
+    if (!our && there?.hostname && hold(there.hostname)) {
+      if (base[key] !== undefined) nextBase[key] = base[key]
+      return there
+    }
     const ourValue = our && ruleValue(our.rule)
     // The 404 catch-all is our default, not somebody's edit: one that is already there stays.
     const was = base[key] ?? (key === ' ' ? ruleValue(CATCH_ALL) : null)
@@ -174,6 +197,39 @@ export function mergeRules(
   return { ingress, base: nextBase, differences }
 }
 
+/**
+ * Which tunnel each route goes through. All routes of one hostname must agree: the first by name
+ * decides, and one that says otherwise is Invalid.
+ */
+export function assignRoutes(
+  routes: RouteSpec[],
+  zones: string[],
+  managed: string[],
+  defaultId: string | null,
+): { byTunnel: Map<string, RouteSpec[]>; statuses: Record<string, RouteStatus> } {
+  const byTunnel = new Map<string, RouteSpec[]>()
+  const statuses: Record<string, RouteStatus> = {}
+  const taken = new Map<string, { tunnel: string; route: string }>()
+  for (const r of [...routes].sort((a, b) => a.name.localeCompare(b.name))) {
+    const id = r.tunnel || defaultId
+    if (!id) continue // the default tunnel could not be read: nothing is known about its routes
+    if (!managed.includes(id)) {
+      statuses[r.name] = { state: 'Invalid', message: `tunnel ${id} is not one of the tunnels managed here` }
+      continue
+    }
+    if (!validateRoute(r, zones)) {
+      const first = taken.get(r.hostname)
+      if (first && first.tunnel !== id) {
+        statuses[r.name] = { state: 'Invalid', message: `route "${first.route}" already sends ${r.hostname} through another tunnel; all routes of a hostname use the same one` }
+        continue
+      }
+      if (!first) taken.set(r.hostname, { tunnel: id, route: r.name })
+    }
+    byTunnel.set(id, [...(byTunnel.get(id) ?? []), r])
+  }
+  return { byTunnel, statuses }
+}
+
 export function planTunnel(input: {
   routes: RouteSpec[]
   zones: string[]
@@ -186,20 +242,20 @@ export function planTunnel(input: {
   /** The tunnel's rules in Cloudflare now, and what we last wrote there. */
   current: IngressRule[]
   base: Base
-  /** Targets of the tunnels this cluster used before this one. */
-  previousTargets?: string[]
-  /** Hostnames whose existing CNAME is to be pointed at this tunnel, whoever made it. */
-  pointHere?: string[]
+  /** May this record, which points elsewhere, be pointed at this tunnel? */
+  mayMove?: (d: DnsRecord) => boolean
+  /** Hostnames that now belong to another tunnel, but whose requests can still arrive at this one. */
+  hold?: Set<string>
+  /** Hostnames that have a route on any tunnel: their records are not deleted. */
+  routed?: Set<string>
 }): Plan {
   const { routes, zones, target, zoneIds, dns } = input
   const statuses: Record<string, RouteStatus> = {}
   const rules: { route: string; rule: IngressRule }[] = []
-  const previous = new Set(input.previousTargets ?? [])
   const moveDns: DnsRecord[] = []
-  const takeDns: DnsRecord[] = []
   const elsewhere: Plan['elsewhere'] = []
   const createDns: { zoneId: string; name: string }[] = []
-  const wanted = new Set<string>()
+  const wanted = new Set<string>(input.routed)
   const seen = new Map<string, string>() // hostname+path -> route name
 
   for (const r of [...routes].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -221,9 +277,9 @@ export function planTunnel(input: {
       continue
     }
     const existing = dns.filter((d) => d.name === r.hostname)
-    const ours = (d: DnsRecord) => d.type === 'CNAME' && d.comment === MANAGED_COMMENT && previous.has(d.content)
-    const asked = (d: DnsRecord) => d.type === 'CNAME' && d.content !== target && !!input.pointHere?.includes(d.name)
-    const foreign = existing.find((d) => !(d.type === 'CNAME' && d.content === target) && !ours(d) && !asked(d))
+    const here = (d: DnsRecord) => d.type === 'CNAME' && d.content === target
+    const moves = (d: DnsRecord) => d.type === 'CNAME' && !here(d) && !!input.mayMove?.(d)
+    const foreign = existing.find((d) => !here(d) && !moves(d))
     if (foreign) {
       if (foreign.type === 'CNAME') elsewhere.push({ route: r.name, hostname: r.hostname, content: foreign.content })
       statuses[r.name] = {
@@ -237,10 +293,7 @@ export function planTunnel(input: {
     if (existing.length === 0 && !createDns.some((c) => c.name === r.hostname)) {
       createDns.push({ zoneId, name: r.hostname })
     }
-    for (const d of existing) {
-      const list = asked(d) ? takeDns : ours(d) ? moveDns : null
-      if (list && !list.includes(d)) list.push(d)
-    }
+    for (const d of existing) if (moves(d) && !moveDns.includes(d)) moveDns.push(d)
     rules.push({
       route: r.name,
       rule: {
@@ -253,7 +306,7 @@ export function planTunnel(input: {
     statuses[r.name] = { state: 'Ready', message: `${r.hostname} -> ${r.service}` }
   }
 
-  const merged = mergeRules(rules, input.current, input.base)
+  const merged = mergeRules(rules, input.current, input.base, (h) => !!input.hold?.has(h.toLowerCase()))
   for (const r of merged.ingress) if (r.hostname) wanted.add(r.hostname)
   // A route that is here but not Ready says so itself.
   const notReady = new Set(routes.filter((r) => statuses[r.name]?.state !== 'Ready').map(ruleKey))
@@ -263,7 +316,7 @@ export function planTunnel(input: {
     (d) => d.type === 'CNAME' && d.content === target && d.comment === MANAGED_COMMENT && !wanted.has(d.name),
   )
 
-  return { ingress: merged.ingress, base: merged.base, differences, createDns, moveDns, takeDns, elsewhere, deleteDns, statuses }
+  return { ingress: merged.ingress, base: merged.base, differences, createDns, moveDns, elsewhere, deleteDns, statuses }
 }
 
 /** Order matters in Cloudflare, so compare exactly. */

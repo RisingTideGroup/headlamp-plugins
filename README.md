@@ -4,13 +4,13 @@ Rising Tide's [Headlamp](https://headlamp.dev) plugins, and the Headlamp image b
 
 | Plugin | What it does |
 |---|---|
-| [`cloudflare-tunnel`](plugins/cloudflare-tunnel) | Sidebar → **Cloudflare Tunnel**: the cluster's tunnel (start, stop, scale the `cloudflared` connector) and its `TunnelRoute`s (list with state, add, delete). Needs the [`cloudflare-tunnel-manager`](backends/cloudflare-tunnel-manager) backend (installed by [`deploy/`](deploy)). |
+| [`cloudflare-tunnel`](plugins/cloudflare-tunnel) | Sidebar → **Cloudflare Tunnel**: every published hostname with its tunnel (add, edit, move, remove), the tunnels and the `cloudflared` that serve them, and importing a tunnel's routes from Cloudflare. Needs the [`cloudflare-tunnel-manager`](backends/cloudflare-tunnel-manager) backend (installed by [`deploy/`](deploy)). |
 | [`do-firewall`](plugins/do-firewall) | Sidebar → **DO Firewall** (in a cluster and on the home screen): the DigitalOcean Kubernetes control-plane firewall allowlist, which DO's control panel does not show. Labels per address, NAT gateway locked, public-IPv4 validation, review before save. Needs each person's own DigitalOcean token. |
 | [`keel`](plugins/keel) | Sidebar → **Auto-updates (Keel)**: Keel's state and recent errors, and automatic image updates per app (on/off, interval, access, history). Needs [our Keel](https://github.com/RisingTideGroup/keel-image) in namespace `keel`; no backend. |
 
 | Backend | What it does |
 |---|---|
-| [`cloudflare-tunnel-manager`](backends/cloudflare-tunnel-manager) | Controller: creates or adopts the cluster's one Cloudflare Tunnel, writes its token for `cloudflared`, keeps routes and DNS in step with `TunnelRoute` objects. Image `ghcr.io/risingtidegroup/cloudflare-tunnel-manager`. |
+| [`cloudflare-tunnel-manager`](backends/cloudflare-tunnel-manager) | Controller: finds or creates the cluster's Cloudflare Tunnels, keeps their tokens for `cloudflared`, and keeps routes and DNS in step with `TunnelRoute` objects. Image `ghcr.io/risingtidegroup/cloudflare-tunnel-manager`. |
 
 ## Deploy
 

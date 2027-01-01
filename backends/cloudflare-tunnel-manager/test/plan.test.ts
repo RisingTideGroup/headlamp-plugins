@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MANAGED_COMMENT, mergeRules, orderRules, planTunnel, ruleValue, sameIngress, validateRoute, zoneFor, type DnsRecord } from '../src/plan.ts'
+import { assignRoutes, MANAGED_COMMENT, mergeRules, orderRules, planTunnel, ruleValue, sameIngress, validateRoute, zoneFor, type DnsRecord } from '../src/plan.ts'
 
 const ZONES = ['example.org', 'example.net']
 const TARGET = 'tun-1.cfargotunnel.com'
@@ -175,4 +175,22 @@ test('per-route settings are passed on, and compared whatever the order of their
   const turned = { access: { audTag: ['x'], teamName: 't', required: true }, noTLSVerify: true }
   assert.ok(sameIngress(plan.ingress, [{ ...plan.ingress[0]!, originRequest: turned }, C404]))
   assert.ok(!sameIngress(plan.ingress, [{ hostname: 'a.example.org', service: svc('a') }, C404]))
+})
+
+test('each route goes through the tunnel it names, else the default; one hostname uses one tunnel', () => {
+  const r = (name: string, hostname: string, tunnel?: string, path?: string) => ({ name, hostname, service: svc('a'), ...(tunnel ? { tunnel } : {}), ...(path ? { path } : {}) })
+  const routes = [r('a', 'a.example.org'), r('b', 'b.example.org', 't2'), r('b2', 'b.example.org', undefined, '^/x'), r('c', 'c.example.org', 't9')]
+  const { byTunnel, statuses } = assignRoutes(routes, ZONES, ['t1', 't2'], 't1')
+  assert.deepEqual([...byTunnel].map(([t, rs]) => [t, rs.map((x) => x.name)]), [['t1', ['a']], ['t2', ['b']]])
+  assert.match(statuses.b2!.message, /route "b" already sends b\.example\.org through another tunnel/)
+  assert.match(statuses.c!.message, /not one of the tunnels managed here/)
+  assert.deepEqual(assignRoutes(routes, ZONES, ['t2'], null).statuses, { c: statuses.c }, 'nothing is said about the routes of a default tunnel that could not be read')
+})
+
+test('merge: a hostname that is leaving keeps its rules here, unreported, until it has left', () => {
+  const theirs = [{ hostname: 'gone.a.com', service: 'edited' }, C404]
+  const base = { 'gone.a.com ': ruleValue({ service: 'x' }) }
+  const held = mergeRules([], theirs, base, (h) => h === 'gone.a.com')
+  assert.deepEqual([held.ingress, held.differences, held.base['gone.a.com ']], [theirs, [], base['gone.a.com ']])
+  assert.deepEqual(mergeRules([], theirs, held.base).ingress, [C404])
 })

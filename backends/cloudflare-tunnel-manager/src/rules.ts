@@ -8,6 +8,8 @@ export interface RouteSpec {
   hostname: string
   service: string
   path?: string
+  /** The id of the tunnel it goes through; none: the default one. */
+  tunnel?: string
   /** Cloudflare's per-route settings (noTLSVerify, httpHostHeader, access, …), passed on as they are. */
   originRequest?: Record<string, unknown>
 }

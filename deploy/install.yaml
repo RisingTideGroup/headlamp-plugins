@@ -37,6 +37,10 @@ spec:
     - jsonPath: .spec.service
       name: Service
       type: string
+    - jsonPath: .spec.tunnel
+      name: Tunnel
+      priority: 1
+      type: string
     - jsonPath: .status.state
       name: State
       type: string
@@ -70,6 +74,11 @@ spec:
                 maxLength: 300
                 pattern: ^((https?|tcp|ssh|rdp|smb)://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:[0-9]{1,5}|http_status:404)$
                 type: string
+              tunnel:
+                description: The id of the tunnel it goes through, one of those in
+                  the settings. Without it, the first of them.
+                pattern: ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$
+                type: string
             required:
             - hostname
             - service
@@ -83,6 +92,7 @@ spec:
               state:
                 enum:
                 - Ready
+                - Waiting
                 - Invalid
                 - Conflict
                 type: string
@@ -481,6 +491,11 @@ spec:
         ports:
         - containerPort: 2000
           name: metrics
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 2000
+          periodSeconds: 5
         resources:
           limits:
             cpu: 500m

@@ -1,125 +1,243 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { LocallyManaged, reconcile, TakeoverRefused } from '../src/reconcile.ts'
-import { makeCloudflare, type Cloudflare } from '../src/cloudflare.ts'
+import { newMemory, reconcile, type Fix } from '../src/reconcile.ts'
+import { makeCloudflare, type Cloudflare, type Tunnel } from '../src/cloudflare.ts'
 import { makeKube, type Kube } from '../src/kube.ts'
-import { MANAGED_COMMENT, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
+import { MANAGED_COMMENT, ruleKey, ruleValue, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
 
-function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null; local?: boolean; starts?: number[] }) {
-  const state = {
-    tunnel: (opts.tunnel ? { id: 't1', name: 'dev-cluster', config_src: opts.local ? 'local' : 'cloudflare' } : null) as null | { id: string; name: string; config_src?: string },
-    base: null as Base | null,
-    previous: [] as string[],
-    ingress: [...(opts.ingress ?? [])] as IngressRule[],
-    dns: [...(opts.dns ?? [])],
-    secret: null as string | null,
-    owned: opts.owned === undefined ? (opts.tunnel ? 't1' : null) : opts.owned,
+const C404: IngressRule = { service: 'http_status:404' }
+const NS = 'tunnel.risingtidegroup.github.io'
+
+/** An API server that holds one Secret, behind the real client. */
+function fakeKube(secret: Record<string, any> | null = null) {
+  const store = { secret, writes: 0 }
+  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (_url, init) => {
+    if (init.body) {
+      store.secret = JSON.parse(String(init.body))
+      store.writes++
+    }
+    return store.secret ? new Response(JSON.stringify(store.secret)) : new Response('{}', { status: 404 })
+  }, () => 'sa-token')
+  return { kube, store }
+}
+const token = (store: { secret: any }, key = 'token') => Buffer.from(store.secret?.data?.[key] ?? '', 'base64').toString()
+
+interface FakeTunnel { ingress?: IngressRule[]; connectors?: number; local?: boolean; broken?: boolean }
+
+/** Cloudflare and a cluster. `go` runs a pass, `seconds` after the last one. */
+function world(opts: { tunnels?: Record<string, FakeTunnel>; settings?: { id?: string; name?: string; run?: boolean }[]; routes?: RouteSpec[]; dns?: [string, string, string?][]; secret?: Record<string, any> }) {
+  const tunnels = Object.fromEntries(Object.entries(opts.tunnels ?? {}).map(([id, t]) => [id, { ingress: [C404], connectors: 1, ...t }])) as Record<string, Required<Pick<FakeTunnel, 'ingress' | 'connectors'>> & FakeTunnel>
+  const w = {
+    tunnels,
+    routes: opts.routes ?? [],
+    settings: (opts.settings ?? [{ id: 't1', run: true }]).map((t) => ({ id: t.id ?? '', name: t.name ?? '', run: !!t.run })),
+    dns: (opts.dns ?? []).map(([name, to, comment]) => ({ id: name, zoneId: 'z1', name, type: 'CNAME', content: `${to}.cfargotunnel.com`, comment })) as DnsRecord[],
     statuses: {} as Record<string, RouteStatus>,
     writes: [] as string[],
+    ...fakeKube(opts.secret ?? null),
+    at: 1e12,
+    memory: newMemory(),
+    hosts: (id: string) => tunnels[id]!.ingress.map((r) => r.hostname ?? '*'),
+    dnsOf: (name: string) => w.dns.find((d) => d.name === name)?.content.split('.')[0],
+    async go(seconds = 5, fix: Fix = {}) {
+      w.at += seconds * 1000
+      const kube = { ...w.kube, listRoutes: async () => w.routes, setStatus: async (n: string, s: RouteStatus) => void (w.statuses[n] = s) } as Kube
+      return reconcile({ accountId: 'a'.repeat(32), tunnels: w.settings, tunnelId: '', tunnelName: '', zones: ['example.org'], tokenSecretName: 's' }, cf, kube, undefined, fix, w.memory, w.at)
+    },
+  }
+  const get = (id: string): Tunnel => {
+    const t = tunnels[id]
+    if (!t || t.broken) throw new Error('Cloudflare GET failed (500)')
+    return { id, name: `n-${id}`, config_src: t.local ? 'local' : 'cloudflare', status: 'healthy' }
   }
   const cf = {
-    async findTunnel() { return state.tunnel },
-    async getTunnel(id: string) { if (state.tunnel?.id !== id) throw new Error('404'); return state.tunnel },
-    async createTunnel(name: string) { state.writes.push('createTunnel'); return (state.tunnel = { id: 't1', name }) },
-    async tunnelToken() { return 'tok-1' },
-    async getIngress() { return state.ingress },
-    async putIngress(_id: string, ing: IngressRule[]) { state.writes.push('putIngress'); state.ingress = ing },
+    async findTunnel(name: string) { return tunnels[name.replace('n-', '')] ? get(name.replace('n-', '')) : null },
+    async getTunnel(id: string) { return get(id) },
+    async createTunnel(name: string) { w.writes.push(`tunnel ${name}`); tunnels[name] = { ingress: [], connectors: 0 }; return { id: name, name } },
+    async tunnelToken(id: string) { return `tok-${id}` },
+    async getIngress(id: string) { return tunnels[id]!.ingress },
+    async putIngress(id: string, ing: IngressRule[]) { w.writes.push(`rules ${id}`); tunnels[id]!.ingress = ing },
     async listZones() { return [{ id: 'z1', name: 'example.org' }, { id: 'z2', name: 'example.net' }] },
-    async recordsByName(_z: string, n: string) { return state.dns.filter((d) => d.name === n) },
-    async recordsPointingAt(_z: string, t: string) { return state.dns.filter((d) => d.content === t) },
-    async createCname(z: string, name: string, t: string) { state.writes.push(`create ${name}`); state.dns.push({ id: name, zoneId: z, name, type: 'CNAME', content: t, comment: MANAGED_COMMENT }) },
-    async connectorStarts() { return opts.starts ?? [] },
-    async pointRecord(_z: string, id: string, t: string) { state.writes.push(`point ${id}`); state.dns = state.dns.map((d) => (d.id === id ? { ...d, content: t, comment: MANAGED_COMMENT } : d)) },
-    async deleteRecord(_z: string, id: string) { state.writes.push(`delete ${id}`); state.dns = state.dns.filter((d) => d.id !== id) },
+    async recordsByName(_z: string, n: string) { return w.dns.filter((d) => d.name === n) },
+    async recordsPointingAt(_z: string, t: string) { return w.dns.filter((d) => d.content === t) },
+    async createCname(z: string, name: string, t: string) { w.writes.push(`create ${name}`); w.dns.push({ id: name, zoneId: z, name, type: 'CNAME', content: t, comment: MANAGED_COMMENT }) },
+    async connectors(id: string) { return tunnels[id]!.connectors },
+    async pointRecord(_z: string, id: string, t: string) { if (id.startsWith('locked')) throw new Error('Cloudflare PATCH failed (403)'); w.writes.push(`point ${id}`); w.dns = w.dns.map((d) => (d.id === id ? { ...d, content: t, comment: MANAGED_COMMENT } : d)) },
+    async deleteRecord(_z: string, id: string) { w.writes.push(`delete ${id}`); w.dns = w.dns.filter((d) => d.id !== id) },
   } as unknown as Cloudflare
-  const kube = {
-    async listRoutes() { return opts.routes },
-    async setStatus(n: string, s: RouteStatus) { state.statuses[n] = s },
-    async ownedTunnelId() { return state.owned },
-    async tunnelState() { return { tunnelId: state.owned, base: state.base, previous: state.previous, since: 1e9 } },
-    async saveBase(_n: string, b: Base) { state.base = b },
-    async ensureTokenSecret(_n: string, t: string, id: string) { if (state.secret === t && state.owned === id) return false; if (state.owned && state.owned !== id) { state.previous.push(state.owned); state.base = null } state.secret = t; state.owned = id; state.writes.push('secret'); return true },
-  } as unknown as Kube
-  return { cf, kube, state }
+  return w
 }
 
-const CFG = { accountId: 'a'.repeat(32), tunnelId: '', tunnelName: 'dev-cluster', zones: ['example.org'], adopt: '' as const, tokenSecretName: 'cloudflared-token' }
-const ROUTES: RouteSpec[] = [
-  { name: 'portal', hostname: 'portal.example.org', service: 'http://portal.apps.svc.cluster.local:3000' },
-  { name: 'proxy', hostname: '*.example.org', service: 'http://proxy.apps.svc.cluster.local:8080' },
-]
+const route = (name: string, tunnel?: string, service = `http://${name}.apps.svc.cluster.local:80`): RouteSpec => ({ name, hostname: `${name}.example.org`, service, ...(tunnel ? { tunnel } : {}) })
+const rule = (name: string, service = `http://${name}.apps.svc.cluster.local:80`): IngressRule => ({ hostname: `${name}.example.org`, service })
+/** The token Secret as an earlier manager left it. */
+const wrote = (id: string, rules: IngressRule[] | null, previous = '') => ({
+  metadata: { resourceVersion: '1', annotations: { [`${NS}/tunnel-id`]: id, [`${NS}/previous-tunnel-ids`]: previous, ...(rules ? { [`${NS}/last-written`]: JSON.stringify(Object.fromEntries(rules.map((r) => [ruleKey(r), ruleValue(r)]))) } : {}) } },
+  data: { token: Buffer.from(`tok-${id}`).toString('base64') },
+})
 
-test('first pass: creates the tunnel, stores its token, routes and DNS; second pass changes nothing', async () => {
-  const { cf, kube, state } = fakes({ routes: ROUTES })
-  const r1 = await reconcile(CFG, cf, kube)
-  assert.equal(r1.created, true)
-  assert.equal(state.secret, 'tok-1')
-  assert.deepEqual(state.ingress.map((i) => i.hostname ?? '*'), ['portal.example.org', '*.example.org', '*'])
-  assert.deepEqual(r1.dnsCreated.sort(), ['*.example.org', 'portal.example.org'])
-  assert.equal(state.statuses.portal!.state, 'Ready')
-
-  state.writes.length = 0
-  const r2 = await reconcile(CFG, cf, kube)
-  assert.equal(r2.created, false)
-  assert.deepEqual(state.writes, [], 'an unchanged cluster makes no writes')
+test('first pass: creates the tunnel, stores its token, rules and DNS; a later pass changes nothing', async () => {
+  const w = world({ settings: [{ name: 'dev', run: true }], routes: [route('portal'), { ...route('proxy'), hostname: '*.example.org' }] })
+  const r = await w.go()
+  assert.equal(token(w.store), 'tok-dev')
+  assert.deepEqual(w.hosts('dev'), ['portal.example.org', '*.example.org', '*'])
+  assert.deepEqual(w.dns.map((d) => d.name).sort(), ['*.example.org', 'portal.example.org'])
+  assert.equal(w.statuses.portal!.state, 'Waiting', 'nothing serves it yet')
+  assert.match(w.statuses.portal!.message, /no cloudflared is connected/)
+  assert.equal(r.tunnels[0]!.tokenKey, 'token')
+  w.tunnels.dev!.connectors = 1
+  w.writes.length = w.store.writes = 0
+  await w.go()
+  assert.equal(w.statuses.portal!.state, 'Ready')
+  assert.deepEqual([w.writes, w.store.writes], [[], 0])
 })
 
 test('removing a route removes its rule and its (managed) DNS record', async () => {
-  const { cf, kube, state } = fakes({ tunnel: true, routes: ROUTES })
-  await reconcile(CFG, cf, kube)
-  const k2 = { ...kube, listRoutes: async () => [ROUTES[0]!] } as unknown as Kube
-  const r = await reconcile(CFG, cf, k2)
-  assert.deepEqual(r.dnsDeleted, ['*.example.org'])
-  assert.deepEqual(state.ingress.map((i) => i.hostname ?? '*'), ['portal.example.org', '*'])
+  const w = world({ tunnels: { t1: {} }, routes: [route('a'), route('b')] })
+  await w.go()
+  w.routes = [route('a')]
+  await w.go()
+  assert.deepEqual(w.hosts('t1'), ['a.example.org', '*'])
+  assert.deepEqual(w.dns.map((d) => d.name), ['a.example.org'])
 })
 
-test('a hand-built record blocks its route and is never touched', async () => {
-  const { cf, kube, state } = fakes({
-    tunnel: true,
-    routes: [{ name: 'n', hostname: 'legacy.example.org', service: 'http://x.y.svc.cluster.local:1' }],
-    dns: [{ id: 'hand', zoneId: 'z1', name: 'legacy.example.org', type: 'CNAME', content: 'other.cfargotunnel.com' }],
-  })
-  await reconcile(CFG, cf, kube)
-  assert.equal(state.statuses.n!.state, 'Conflict')
-  assert.ok(state.dns.some((d) => d.id === 'hand'))
-  assert.ok(!state.writes.some((w) => w.includes('legacy')))
+test('a tunnel keeps the routes it has, pass after pass, until somebody says otherwise', async () => {
+  const theirs = [{ ...rule('app', 'http://web:80'), originRequest: { noTLSVerify: true } }, C404]
+  const w = world({ tunnels: { t1: { ingress: theirs } } })
+  for (let i = 0; i < 2; i++) assert.deepEqual((await w.go()).tunnels[0]!.differences.map((d) => [d.kind, d.key]), [['unknown', 'app.example.org ']])
+  assert.deepEqual([w.hosts('t1'), w.writes], [['app.example.org', '*'], []])
+  assert.equal(w.store.secret!.metadata.annotations[`${NS}/tunnel-id`], 'keep:t1', 'a manager that would overwrite them refuses it')
+  await w.go(5, { useCluster: { tunnel: 't2', key: 'app.example.org ' } })
+  assert.equal(w.tunnels.t1!.ingress.length, 2, 'not for another tunnel')
+  await w.go(5, { useCluster: { tunnel: 't1', key: 'app.example.org ' } })
+  assert.deepEqual(w.tunnels.t1!.ingress, [C404])
 })
 
-test('a tunnel with routes this cluster never wrote is refused before its token is written', async () => {
-  const { cf, kube, state } = fakes({
-    tunnel: true,
-    owned: null,
-    routes: ROUTES,
-    ingress: [{ hostname: 'app.easypanel.example', service: 'http://app:80' }, { service: 'http_status:404' }],
-  })
-  await assert.rejects(reconcile(CFG, cf, kube), (e: Error) => e instanceof TakeoverRefused && /app\.easypanel\.example/.test(e.message))
-  assert.deepEqual(state.writes, [], 'nothing written: no token, no ingress, no DNS')
-  assert.equal(state.secret, null)
+test('a token is fetched only for a tunnel we run, each under its own key', async () => {
+  const w = world({ tunnels: { t1: { ingress: [rule('x'), C404] }, t2: {}, t3: {} }, settings: [{ id: 't1' }, { id: 't2', run: true }, { id: 't3', run: true }] })
+  const r = await w.go()
+  assert.deepEqual(Object.keys(w.store.secret!.data), ['token', 'token-t3'])
+  assert.deepEqual([token(w.store), token(w.store, 'token-t3')], ['tok-t2', 'tok-t3'])
+  assert.deepEqual(r.tunnels.map((t) => t.tokenKey), [null, 'token', 'token-t3'])
+  // Running the first as well must not take the key away from the second's cloudflared.
+  w.settings[0]!.run = true
+  await w.go()
+  assert.deepEqual([token(w.store), token(w.store, 'token-t1')], ['tok-t2', 'tok-t1'])
+  // No longer managed: its token goes; the key that cloudflared pods were made with stays.
+  w.settings = [{ id: 't1', name: '', run: true }]
+  await w.go()
+  assert.deepEqual(Object.keys(w.store.secret!.data), ['token', 'token-t1'])
+  assert.deepEqual((await w.kube.secretState('s')).previous, ['t3'])
 })
 
-test('TUNNEL_ADOPT=replace takes such a tunnel over; afterwards it is owned', async () => {
-  const { cf, kube, state } = fakes({
-    tunnel: true,
-    owned: null,
-    routes: ROUTES,
-    ingress: [{ hostname: 'app.easypanel.example', service: 'http://app:80' }, { service: 'http_status:404' }],
-  })
-  await reconcile({ ...CFG, adopt: 'replace' }, cf, kube)
-  assert.equal(state.owned, 't1')
-  assert.ok(!state.ingress.some((i) => i.hostname === 'app.easypanel.example'))
-  await reconcile(CFG, cf, kube) // owned now: no adopt flag needed
+test('moving a hostname: every step leaves a tunnel that can answer', async () => {
+  const w = world({ tunnels: { t1: {}, t2: {} }, settings: [{ id: 't1' }, { id: 't2' }], routes: [route('a'), { ...route('a'), name: 'a-api', path: '^/api' }, route('b')] })
+  await w.go()
+  await w.go()
+  // Two routes, changed one after the other, with a pass in between.
+  w.routes = [route('a', 't2'), w.routes[1]!, w.routes[2]!]
+  await w.go()
+  assert.equal(w.tunnels.t1!.ingress.filter((r) => r.hostname === 'a.example.org').length, 2)
+  w.routes = [route('a', 't2'), { ...route('a', 't2'), name: 'a-api', path: '^/api' }, w.routes[2]!]
+  const r = await w.go()
+  assert.deepEqual([r.again, w.dnsOf('a.example.org'), w.statuses.a!.state], [true, 't1', 'Waiting'])
+  assert.deepEqual(w.hosts('t2'), ['a.example.org', 'a.example.org', '*'])
+  await w.go()
+  assert.deepEqual([w.dnsOf('a.example.org'), w.statuses.a!.state], ['t2', 'Ready'])
+  assert.deepEqual(w.hosts('t1'), ['a.example.org', 'a.example.org', 'b.example.org', '*'], 'requests may still arrive here')
+  await w.go(30)
+  assert.equal(w.hosts('t1').length, 4)
+  const last = await w.go(40)
+  assert.deepEqual(w.hosts('t1'), ['b.example.org', '*'])
+  assert.deepEqual(last.tunnels.map((t) => t.differences), [[], []])
+  assert.equal(w.dnsOf('b.example.org'), 't1')
 })
 
-test('an empty unowned tunnel is taken without the flag; TUNNEL_ID selects it; no zone list = every visible zone', async () => {
-  const { cf, kube, state } = fakes({
-    tunnel: true,
-    owned: null,
-    routes: [{ name: 'n', hostname: 'a.example.net', service: 'http://x.y.svc.cluster.local:1' }],
+test('moving to a tunnel nobody serves waits, and the hostname stays where it works', async () => {
+  const w = world({ tunnels: { t1: {}, t2: { connectors: 0 } }, settings: [{ id: 't1' }, { id: 't2' }], routes: [route('a')] })
+  await w.go()
+  w.routes = [route('a', 't2')]
+  for (let i = 0; i < 3; i++) await w.go(100)
+  assert.deepEqual([w.dnsOf('a.example.org'), w.hosts('t1')], ['t1', ['a.example.org', '*']])
+  assert.match(w.statuses.a!.message, /still on n-t1: it moves once a cloudflared is connected to tunnel n-t2/)
+  w.tunnels.t2!.connectors = 1
+  await w.go()
+  assert.equal(w.dnsOf('a.example.org'), 't2')
+})
+
+test("after an older manager changed the cluster's tunnel, what it left behind follows", async () => {
+  // The settings say t1, somebody else's cloudflared serves it, and our hostname is still on t0.
+  const w = world({
+    tunnels: { t1: { ingress: [rule('web'), rule('headlamp'), C404] }, t0: { ingress: [rule('headlamp'), C404], connectors: 0 } },
+    secret: wrote('keep:t1', [rule('web'), rule('headlamp'), C404], 't0'), routes: [route('web'), route('headlamp')],
+    dns: [['web.example.org', 't1'], ['headlamp.example.org', 't0', MANAGED_COMMENT]],
   })
-  const r = await reconcile({ ...CFG, tunnelId: 't1', tunnelName: '', zones: [] }, cf, kube)
-  assert.deepEqual(r.zones, ['example.org', 'example.net'])
-  assert.equal(r.statuses.n!.state, 'Ready')
-  assert.equal(state.owned, 't1')
+  await w.go()
+  assert.deepEqual([w.dnsOf('headlamp.example.org'), w.statuses.headlamp!.state, w.statuses.web!.state], ['t1', 'Ready', 'Ready'])
+  assert.deepEqual(w.writes, ['point headlamp.example.org'], 'and nothing else changed')
+})
+
+test('the first pass after a manager that kept no record takes what is there for our own', async () => {
+  const w = world({ tunnels: { t1: { ingress: [rule('old'), C404] } }, secret: wrote('t1', null), routes: [route('a')] })
+  assert.deepEqual((await w.go()).tunnels[0]!.differences, [])
+  assert.deepEqual(w.hosts('t1'), ['a.example.org', '*'])
+})
+
+test('one tunnel that fails, or keeps its routes in a file, does not stop the others', async () => {
+  const w = world({ tunnels: { t1: { broken: true }, t2: {}, t3: { local: true } }, settings: [{ id: 't1', run: true }, { id: 't2' }, { id: 't3', run: true }], routes: [route('a'), route('b', 't2'), route('c', 't3')] })
+  const r = await w.go()
+  assert.match(r.tunnels[0]!.error, /500/)
+  assert.match(r.tunnels[2]!.error, /configuration file/)
+  assert.deepEqual(w.writes, ['rules t2', 'create b.example.org'])
+  assert.deepEqual(Object.keys(w.statuses), ['b'])
+  assert.deepEqual(w.store.secret!.data, {})
+})
+
+test("a record that is not ours blocks its route and is not touched, unless asked", async () => {
+  const w = world({ tunnels: { t1: {} }, routes: [route('a')], dns: [['a.example.org', 'other']] })
+  const r = await w.go()
+  assert.deepEqual(r.tunnels[0]!.elsewhere, [{ route: 'a', hostname: 'a.example.org', content: 'other.cfargotunnel.com' }])
+  assert.deepEqual([w.statuses.a!.state, w.writes], ['Conflict', []])
+  assert.equal((await w.go(5, { pointHere: 'a.example.org' })).again, true, 'its rule first')
+  await w.go()
+  assert.deepEqual([w.dnsOf('a.example.org'), w.statuses.a!.state], ['t1', 'Ready'])
+})
+
+test('a new route does not take a hostname from another managed tunnel that serves it by hand', async () => {
+  const w = world({ tunnels: { t1: { ingress: [rule('a', 'http://hand:80'), C404] }, t2: {} }, settings: [{ id: 't1' }, { id: 't2' }], routes: [route('a', 't2')], dns: [['a.example.org', 't1']] })
+  for (let i = 0; i < 3; i++) await w.go()
+  assert.deepEqual([w.dnsOf('a.example.org'), w.statuses.a!.state], ['t1', 'Conflict'])
+})
+
+test('a record that cannot be changed says so, and does not stop the others', async () => {
+  const w = world({ tunnels: { t1: {} }, secret: wrote('t1', [C404], 't0'), routes: [route('locked'), route('a')], dns: [['locked.example.org', 't0', MANAGED_COMMENT], ['a.example.org', 't0', MANAGED_COMMENT]] })
+  await w.go()
+  await w.go()
+  assert.match(w.statuses.locked!.message, /403/)
+  assert.deepEqual([w.statuses.locked!.state, w.statuses.a!.state], ['Waiting', 'Ready'])
+})
+
+test("somebody else's token Secret is never written", async () => {
+  const w = world({ tunnels: { t1: {} }, secret: { metadata: { labels: { app: 'theirs' } }, data: { token: 'eA==' } } })
+  await assert.rejects(w.go(), /TOKEN_SECRET_NAME/)
+  await assert.rejects(w.kube.saveToken('s', 't1', 'x'), /not created by this manager/)
+  assert.deepEqual([w.writes, w.store.writes], [[], 0])
+})
+
+test('kube client: a base kept before the token moves to its key; an older definition gets Conflict for Waiting', async () => {
+  const { kube, store } = fakeKube()
+  await kube.saveBase('s', 't1', { 'a ': '1' })
+  await kube.saveToken('s', 't1', 'x')
+  assert.deepEqual((await kube.secretState('s')).bases, { t1: { 'a ': '1' } })
+  assert.equal(store.secret!.metadata.annotations[`${NS}/last-written`], '{"a ":"1"}')
+  const seen: string[] = []
+  const old = makeKube({ server: 'https://k', namespace: 'n', tokenFile: '/x' }, async (_u, init) => {
+    const { state } = JSON.parse(String(init.body)).status
+    seen.push(state)
+    return new Response('{}', { status: state === 'Waiting' ? 422 : 200 })
+  }, () => 't')
+  await old.setStatus('r', { state: 'Waiting', message: 'm' })
+  assert.deepEqual(seen, ['Waiting', 'Conflict'])
 })
 
 // --- the HTTP clients ------------------------------------------------------------------
@@ -135,122 +253,4 @@ test('cloudflare client: bearer auth, Cloudflare errors surfaced without the tok
   assert.match(seen[0]!.url, /\/accounts\/acct\/cfd_tunnel\?is_deleted=false&name=dev-cluster$/)
   assert.equal((seen[0]!.init.headers as Record<string, string>).authorization, 'Bearer SECRET-TOKEN')
   await assert.rejects(cf.getIngress('t1'), (e: Error) => /403/.test(e.message) && /nope/.test(e.message) && !e.message.includes('SECRET-TOKEN'))
-})
-
-test('kube client: creates the token Secret, updates it on change, leaves it when equal', async () => {
-  let stored: { data: Record<string, string>; metadata: { resourceVersion: string; annotations?: Record<string, string> } } | null = null
-  const calls: string[] = []
-  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (url, init) => {
-    calls.push(`${init.method} ${url.replace('https://k', '')}`)
-    if (init.method === 'GET') return stored ? new Response(JSON.stringify(stored)) : new Response('{}', { status: 404 })
-    const body = JSON.parse(String(init.body)) as { data: Record<string, string>; metadata: { annotations: Record<string, string> } }
-    stored = { data: body.data, metadata: { resourceVersion: '2', annotations: body.metadata.annotations } } as typeof stored
-    return new Response(JSON.stringify(stored), { status: init.method === 'POST' ? 201 : 200 })
-  }, () => 'sa-token')
-  assert.equal(await kube.ensureTokenSecret('cloudflared-token', 'a', 't1'), true)
-  assert.equal(await kube.ensureTokenSecret('cloudflared-token', 'a', 't1'), false)
-  assert.equal(await kube.ensureTokenSecret('cloudflared-token', 'b', 't1'), true)
-  assert.deepEqual(calls, [
-    'GET /api/v1/namespaces/cloudflare-tunnel/secrets/cloudflared-token',
-    'POST /api/v1/namespaces/cloudflare-tunnel/secrets',
-    'GET /api/v1/namespaces/cloudflare-tunnel/secrets/cloudflared-token',
-    'GET /api/v1/namespaces/cloudflare-tunnel/secrets/cloudflared-token',
-    'PUT /api/v1/namespaces/cloudflare-tunnel/secrets/cloudflared-token',
-  ])
-  assert.equal(Buffer.from(stored!.data.token!, 'base64').toString(), 'b')
-  assert.equal(stored!.metadata.annotations!['tunnel.risingtidegroup.github.io/tunnel-id'], 't1')
-  assert.equal(await kube.ownedTunnelId('cloudflared-token'), 't1')
-})
-
-test('kube client: a token Secret made by somebody else is never written', async () => {
-  const calls: string[] = []
-  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (_url, init) => {
-    calls.push(init.method!)
-    return new Response(JSON.stringify({ metadata: { resourceVersion: '1', labels: { app: 'theirs' } }, data: { token: 'eA==' } }))
-  }, () => 'sa-token')
-  assert.equal((await kube.tunnelState('cloudflared-token')).notOurs, true)
-  await assert.rejects(kube.ensureTokenSecret('cloudflared-token', 'a', 't1', true), /not created by this manager/)
-  assert.ok(calls.every((m) => m === 'GET'))
-
-  const { cf, kube: fake, state } = fakes({ tunnel: true, owned: null, routes: [], ingress: OLD })
-  await assert.rejects(reconcile({ ...CFG, adopt: 'keep' }, cf, { ...fake, tunnelState: async () => ({ notOurs: true, tunnelId: null, base: null, previous: [], since: 0 }) }), /TOKEN_SECRET_NAME/)
-  assert.deepEqual(state.writes, [])
-})
-
-test('kube client: a kept tunnel is marked so that an older manager refuses it', async () => {
-  let stored: unknown = null
-  const kube = makeKube({ server: 'https://k', namespace: 'cloudflare-tunnel', tokenFile: '/x' }, async (_url, init) => {
-    if (init.body) stored = JSON.parse(String(init.body))
-    return stored ? new Response(JSON.stringify(stored)) : new Response('{}', { status: 404 })
-  }, () => 'sa-token')
-  const mark = () => (stored as { metadata: { annotations: Record<string, string> } }).metadata.annotations['tunnel.risingtidegroup.github.io/tunnel-id']
-  assert.equal(await kube.ensureTokenSecret('s', 'a', 't1', true), true)
-  assert.equal(mark(), 'keep:t1')
-  assert.equal(await kube.ownedTunnelId('s'), 't1')
-  assert.equal(await kube.ensureTokenSecret('s', 'a', 't1'), false)
-  assert.equal(await kube.ensureTokenSecret('s', 'b', 't1'), true)
-  assert.equal(mark(), 'keep:t1')
-  assert.equal(await kube.ensureTokenSecret('s', 'c', 't2'), true)
-  assert.equal(mark(), 't2')
-  assert.deepEqual((await kube.tunnelState('s')).previous, ['t1'])
-})
-
-const OLD = [
-  { hostname: 'app.example.org', service: 'http://web:80', originRequest: { noTLSVerify: true } },
-  { service: 'http_status:404' },
-]
-
-test('TUNNEL_ADOPT=keep: the routes stay as they are and are reported, pass after pass', async () => {
-  const { cf, kube, state } = fakes({ tunnel: true, owned: null, routes: [], ingress: OLD })
-  for (let i = 0; i < 2; i++) {
-    const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
-    assert.deepEqual(state.ingress, OLD)
-    assert.deepEqual(r.differences.map((d) => [d.kind, d.key]), [['unknown', 'app.example.org ']])
-  }
-  assert.ok(!state.writes.includes('putIngress'))
-  await reconcile(CFG, cf, kube, undefined, { useCluster: 'app.example.org ' })
-  assert.deepEqual(state.ingress, [{ service: 'http_status:404' }], 'removed once somebody says so')
-})
-
-test('a tunnel whose routes are in a file is refused, whatever the settings say', async () => {
-  const { cf, kube, state } = fakes({ tunnel: true, owned: null, routes: ROUTES, local: true })
-  await assert.rejects(reconcile({ ...CFG, adopt: 'replace' }, cf, kube), LocallyManaged)
-  assert.deepEqual(state.writes, [])
-})
-
-test('the first pass after an upgrade takes what is there for our own, as the last version left it', async () => {
-  const { cf, kube, state } = fakes({ tunnel: true, routes: [ROUTES[0]!], ingress: [...OLD] })
-  const r = await reconcile(CFG, cf, kube)
-  assert.deepEqual(state.ingress.map((i) => i.hostname ?? '*'), ['portal.example.org', '*'])
-  assert.deepEqual(r.differences, [])
-})
-
-test('changing tunnels: DNS follows only once a new connector of ours is on the new tunnel', async () => {
-  const starts: number[] = [1]
-  const { cf, kube, state } = fakes({
-    tunnel: true, owned: 't0', routes: [ROUTES[0]!], ingress: OLD, starts,
-    dns: [
-      { id: 'mine', zoneId: 'z1', name: 'portal.example.org', type: 'CNAME', content: 't0.cfargotunnel.com', comment: MANAGED_COMMENT },
-    ],
-  })
-  const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
-  assert.deepEqual(r.waiting, ['portal.example.org'])
-  assert.equal(r.statuses.portal!.state, 'Ready')
-  assert.equal(state.dns[0]!.content, 't0.cfargotunnel.com')
-  starts.push(1e9)
-  const r2 = await reconcile(CFG, cf, kube)
-  assert.deepEqual(r2.waiting, [])
-  assert.equal(state.dns[0]!.content, 't1.cfargotunnel.com')
-})
-
-test("a hostname on somebody else's CNAME is pointed here only when asked", async () => {
-  const { cf, kube, state } = fakes({
-    tunnel: true, routes: [ROUTES[0]!],
-    dns: [{ id: 'hand', zoneId: 'z1', name: 'portal.example.org', type: 'CNAME', content: 'other.cfargotunnel.com' }],
-  })
-  const r = await reconcile(CFG, cf, kube)
-  assert.deepEqual(r.elsewhere, [{ route: 'portal', hostname: 'portal.example.org', content: 'other.cfargotunnel.com' }])
-  const r2 = await reconcile(CFG, cf, kube, undefined, { pointHere: 'portal.example.org' })
-  assert.equal(r2.statuses.portal!.state, 'Ready')
-  assert.equal(state.dns[0]!.content, 't1.cfargotunnel.com')
 })
