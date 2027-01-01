@@ -30,6 +30,7 @@ import {
   fix,
   getTunnelRoutes,
   importRule,
+  limitsEgress,
   IngressRule,
   listOtherTunnels,
   OtherTunnel,
@@ -947,6 +948,13 @@ function TakeOverDialog(props: {
                   </MenuItem>
                 ))}
               </TextField>
+              {cluster && !own && oldNamespace && props.routes.length > 0 && limitsEgress(oldNamespace, cluster.netpols) && (
+                <Alert severity="warning">
+                  A network policy in {oldNamespace} limits what the old cloudflared can reach. Once both serve this tunnel, it
+                  also gets requests for {props.routes.map(r => r.hostname).join(', ')}. If it cannot reach those apps, they fail
+                  for some visitors until it is stopped or the policy lets it through.
+                </Alert>
+              )}
               {rows.map(r => (
                 <Stack key={r.i} direction="row" spacing={2} alignItems="center">
                   <Box sx={{ flexGrow: 1 }}>

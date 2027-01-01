@@ -5,7 +5,7 @@ import { makeCloudflare, type Cloudflare } from '../src/cloudflare.ts'
 import { makeKube, type Kube } from '../src/kube.ts'
 import { MANAGED_COMMENT, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus } from '../src/plan.ts'
 
-function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null; local?: boolean; starts?: number[] }) {
+function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[]; ingress?: IngressRule[]; owned?: string | null; local?: boolean; starts?: number[]; oldStarts?: number[] }) {
   const state = {
     tunnel: (opts.tunnel ? { id: 't1', name: 'dev-cluster', config_src: opts.local ? 'local' : 'cloudflare' } : null) as null | { id: string; name: string; config_src?: string },
     base: null as Base | null,
@@ -28,8 +28,8 @@ function fakes(opts: { tunnel?: boolean; routes: RouteSpec[]; dns?: DnsRecord[];
     async recordsByName(_z: string, n: string) { return state.dns.filter((d) => d.name === n) },
     async recordsPointingAt(_z: string, t: string) { return state.dns.filter((d) => d.content === t) },
     async createCname(z: string, name: string, t: string) { state.writes.push(`create ${name}`); state.dns.push({ id: name, zoneId: z, name, type: 'CNAME', content: t, comment: MANAGED_COMMENT }) },
-    async connectorStarts() { return opts.starts ?? [] },
-    async pointRecord(_z: string, id: string, t: string) { state.writes.push(`point ${id}`); state.dns = state.dns.map((d) => (d.id === id ? { ...d, content: t, comment: MANAGED_COMMENT } : d)) },
+    async connectorStarts(id: string) { return (id === 't0' ? opts.oldStarts : opts.starts) ?? [] },
+    async pointRecord(_z: string, id: string, t: string) { if (id === 'locked') throw new Error('Cloudflare PATCH failed (403)'); state.writes.push(`point ${id}`); state.dns = state.dns.map((d) => (d.id === id ? { ...d, content: t, comment: MANAGED_COMMENT } : d)) },
     async deleteRecord(_z: string, id: string) { state.writes.push(`delete ${id}`); state.dns = state.dns.filter((d) => d.id !== id) },
   } as unknown as Cloudflare
   const kube = {
@@ -228,19 +228,36 @@ test('the first pass after an upgrade takes what is there for our own, as the la
 test('changing tunnels: DNS follows only once a new connector of ours is on the new tunnel', async () => {
   const starts: number[] = [1]
   const { cf, kube, state } = fakes({
-    tunnel: true, owned: 't0', routes: [ROUTES[0]!], ingress: OLD, starts,
+    tunnel: true, owned: 't0', routes: [ROUTES[0]!], ingress: OLD, starts, oldStarts: [1],
     dns: [
       { id: 'mine', zoneId: 'z1', name: 'portal.example.org', type: 'CNAME', content: 't0.cfargotunnel.com', comment: MANAGED_COMMENT },
     ],
   })
   const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
   assert.deepEqual(r.waiting, ['portal.example.org'])
-  assert.equal(r.statuses.portal!.state, 'Ready')
+  assert.equal(r.statuses.portal!.state, 'Conflict', 'not Ready while its DNS is on the last tunnel')
+  assert.match(state.statuses.portal!.message, /last tunnel/)
   assert.equal(state.dns[0]!.content, 't0.cfargotunnel.com')
   starts.push(1e9)
   const r2 = await reconcile(CFG, cf, kube)
   assert.deepEqual(r2.waiting, [])
   assert.equal(state.dns[0]!.content, 't1.cfargotunnel.com')
+})
+
+test('changing tunnels: DNS moves at once when nothing serves the last tunnel any more', async () => {
+  const mine = (id: string, name: string) => ({ id, zoneId: 'z1', name, type: 'CNAME', content: 't0.cfargotunnel.com', comment: MANAGED_COMMENT })
+  const { cf, kube, state } = fakes({
+    tunnel: true, owned: 't0', ingress: OLD, starts: [1], oldStarts: [],
+    routes: [ROUTES[0]!, { ...ROUTES[0]!, name: 'stuck', hostname: 'a.example.org' }],
+    dns: [mine('locked', 'a.example.org'), mine('mine', 'portal.example.org')],
+  })
+  const r = await reconcile({ ...CFG, adopt: 'keep' }, cf, kube)
+  assert.deepEqual(r.waiting, [])
+  assert.equal(state.dns[1]!.content, 't1.cfargotunnel.com')
+  assert.equal(r.statuses.portal!.state, 'Ready')
+  // One that cannot be changed says so, and does not stop the other.
+  assert.equal(r.statuses.stuck!.state, 'Conflict')
+  assert.match(r.statuses.stuck!.message, /403/)
 })
 
 test("a hostname on somebody else's CNAME is pointed here only when asked", async () => {

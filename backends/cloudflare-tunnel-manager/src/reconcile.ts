@@ -10,10 +10,11 @@
 // own cloudflared is always refused: writing to it would switch it over to an empty list.
 //
 // Changing tunnels: our hostnames' DNS (Headlamp's own among them) still points at the last tunnel.
-// It is moved only once a cloudflared that started after the new token was written is connected to
-// the new one, so a hostname never points at a tunnel that none of our connectors serves.
+// It is moved once a cloudflared that started after the new token was written is connected to the new
+// one, or as soon as nothing serves the last one any more: from then on, staying is what breaks it.
+// Until it has moved, its route is not Ready.
 
-import type { Cloudflare, Tunnel } from './cloudflare.ts'
+import { CloudflareError, type Cloudflare, type Tunnel } from './cloudflare.ts'
 import type { Kube } from './kube.ts'
 import { planTunnel, ruleKey, ruleValue, sameIngress, zoneFor, type Base, type Difference, type DnsRecord, type IngressRule, type Plan, type RouteStatus } from './plan.ts'
 import type { Settings } from './settings.ts'
@@ -72,6 +73,15 @@ export interface Fix {
   useCluster?: string
   /** A hostname whose CNAME goes elsewhere: point it at this tunnel. */
   pointHere?: string
+}
+
+/** Does any cloudflared serve the tunnel a record points at? A deleted tunnel has none. */
+async function isServed(cf: Cloudflare, target: string): Promise<boolean> {
+  try {
+    return (await cf.connectorStarts(target.split('.')[0]!)).length > 0
+  } catch (e) {
+    return !(e instanceof CloudflareError && e.status === 404)
+  }
 }
 
 export async function reconcile(
@@ -158,17 +168,30 @@ export async function reconcile(
   }
   await kube.saveBase(cfg.tokenSecretName, plan.base)
 
+  // A record that could not be changed is its own route's problem, and must not stop the others.
+  const held = new Map<string, string>()
   const point = async (d: DnsRecord) => {
-    await cf.pointRecord(d.zoneId, d.id, target)
-    log(`DNS moved: ${d.name} -> ${target}`)
+    try {
+      await cf.pointRecord(d.zoneId, d.id, target)
+      log(`DNS moved: ${d.name} -> ${target}`)
+    } catch (e) {
+      held.set(d.name, `DNS still points at ${d.content}, and could not be changed: ${(e as Error).message}`)
+      log(`DNS not moved: ${d.name}: ${(e as Error).message}`)
+    }
   }
   for (const d of plan.takeDns) await point(d)
   let waiting: string[] = []
   if (plan.moveDns.length) {
     // A minute of slack for clocks that differ.
-    const joined = (await cf.connectorStarts(tunnel.id)).some((t) => t >= now.since - 60_000)
-    if (!joined) waiting = plan.moveDns.map((d) => d.name)
-    for (const d of joined ? plan.moveDns : []) await point(d)
+    const starts = await cf.connectorStarts(tunnel.id)
+    const joined = starts.some((t) => t >= now.since - 60_000)
+    for (const d of plan.moveDns) {
+      if (joined || (starts.length > 0 && !(await isServed(cf, d.content)))) await point(d)
+      else {
+        waiting.push(d.name)
+        held.set(d.name, `DNS still points at the last tunnel (${d.content}); it moves once our cloudflared has restarted and connected to this one`)
+      }
+    }
   }
 
   const dnsCreated: string[] = []
@@ -184,6 +207,10 @@ export async function reconcile(
     log(`DNS deleted (no route any more): ${d.name}`)
   }
 
+  for (const r of routes) {
+    const why = held.get(r.hostname)
+    if (why && plan.statuses[r.name]?.state === 'Ready') plan.statuses[r.name] = { state: 'Conflict', message: why }
+  }
   for (const [name, status] of Object.entries(plan.statuses)) {
     await kube.setStatus(name, status).catch((e: unknown) => log(`status for ${name} not written: ${(e as Error).message}`))
   }

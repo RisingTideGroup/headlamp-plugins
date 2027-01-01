@@ -752,6 +752,10 @@ function keepsTunnelOut(namespace: string, netpols: any[]): boolean {
   return closed && !admits;
 }
 
+/** A policy limits what the namespace may connect to: its cloudflared may not reach every app. */
+export const limitsEgress = (namespace: string, netpols: any[]): boolean =>
+  netpols.some(p => p.metadata.namespace === namespace && (p.spec?.policyTypes ?? (p.spec?.egress ? ['Egress'] : [])).includes('Egress'));
+
 /** Create a TunnelRoute from Cloudflare's rule, or give an existing one Cloudflare's values. */
 export async function importRule(r: Request, rule: RuleInput, zones: string[], taken: string[], existing?: string | null): Promise<void> {
   const problem = checkRule(rule, zones);

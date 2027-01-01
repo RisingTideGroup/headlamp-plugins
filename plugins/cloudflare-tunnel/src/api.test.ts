@@ -27,6 +27,7 @@ import {
   updateRule,
   Cluster,
   importRule,
+  limitsEgress,
   listOtherTunnels,
   takeOver,
   toRule,
@@ -319,6 +320,14 @@ describe('taking over a tunnel', () => {
     const rule = { hostname: 'a.example.org', service: 'http://shop.edge.svc.cluster.local:80', originRequest: { noTLSVerify: true } };
     await expect(importRule(request, rule, zones, [])).rejects.toThrow('Update the bundle');
     expect(calls.map(c => c.path.split('?')[1])).toEqual(['dryRun=All']);
+  });
+
+  it('notices a policy that limits what the old cloudflared can reach', () => {
+    const p = (spec: object) => [{ metadata: { namespace: 'edge' }, spec }];
+    expect(limitsEgress('edge', p({ policyTypes: ['Ingress', 'Egress'] }))).toBe(true);
+    expect(limitsEgress('edge', p({ egress: [] }))).toBe(true);
+    expect(limitsEgress('edge', p({ ingress: [] }))).toBe(false);
+    expect(limitsEgress('other', p({ egress: [] }))).toBe(false);
   });
 
   it('never lists the cloudflared in use as another tunnel', async () => {

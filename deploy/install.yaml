@@ -481,6 +481,11 @@ spec:
         ports:
         - containerPort: 2000
           name: metrics
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 2000
+          periodSeconds: 5
         resources:
           limits:
             cpu: 500m

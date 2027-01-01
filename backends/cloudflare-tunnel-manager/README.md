@@ -21,10 +21,10 @@ Each pass (every 30 s, or right after a Save in Headlamp):
    Cloudflare keep their place, and one that was added, changed or removed there since the last
    write is left alone and reported as a difference (`POST /api/fix` settles it);
 6. make DNS match: create a proxied CNAME to the tunnel where none exists, delete its own
-   records whose route is gone. After a change of tunnel, its own records move only once a
-   `cloudflared` started with the new token is connected;
+   records whose route is gone. After a change of tunnel, its own records move once a
+   `cloudflared` started with the new token is connected, or nothing serves the last tunnel any more;
 7. write each route's status: `Ready`, `Invalid` (bad hostname, zone or service) or
-   `Conflict` (the hostname's DNS already points elsewhere — left untouched).
+   `Conflict` (the hostname's DNS points elsewhere, or has not moved from the last tunnel yet).
 
 It also serves a small API for the Headlamp plugin (status, and the accounts, tunnels and zones
 the token can see, because api.cloudflare.com does not answer browsers); see `src/server.ts`.
