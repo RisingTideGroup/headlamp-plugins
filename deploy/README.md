@@ -103,7 +103,12 @@ cloudflare-tunnel-operator` lists them).
 
 ## Upgrades
 
-The Headlamp tag moves with every build of this repo and the pod pulls `Always`:
+In Headlamp: sidebar → [**Stack upgrade**](../plugins/stack-upgrade) → **Upgrade**. It applies the latest bundle
+and restarts what runs an older image; saved settings and scale stay. If the page is not there yet,
+restart Deployment `headlamp` once and reload. Do not paste `install.yaml` into Headlamp's Create / Apply: that
+replaces whole objects, and empties the saved Cloudflare token.
+
+By hand: the Headlamp tag moves with every build of this repo and the pod pulls `Always`:
 `kubectl -n headlamp rollout restart deploy/headlamp` picks up a new build. The manager's
 `main` tag works the same way (`kubectl -n cloudflare-tunnel rollout restart deploy/cloudflare-tunnel-manager`).
 

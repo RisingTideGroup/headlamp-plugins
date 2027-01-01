@@ -38,7 +38,8 @@ a Cloudflare Access application for the hostname afterwards.
 Run it again to finish a run that stopped, or to apply a newer bundle. It keeps the tunnel
 settings and Keel's password, a stopped tunnel stays stopped, and nothing restarts unless the
 bundle changed. A new build of the Headlamp image needs
-`kubectl -n headlamp rollout restart deploy/headlamp`.
+`kubectl -n headlamp rollout restart deploy/headlamp`. Without access from
+your computer, upgrade in Headlamp: sidebar → **Stack upgrade**.
 
 ## On a cluster that already runs other things
 
