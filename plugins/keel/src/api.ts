@@ -9,6 +9,9 @@
 //
 // Keel may update only the Deployments it is given by name. Turning auto-update on therefore
 // also adds the Deployment and its pull secrets to Role `keel-auto-update` in its namespace.
+//
+// The one Secret this page reads or writes is keel/keel-auth, the login Keel's webhooks ask for,
+// and only while its dialog is open.
 
 export const NAMESPACE = 'keel';
 export const DEPLOYMENT = 'keel';
@@ -75,6 +78,90 @@ export async function getKeel(r: Request): Promise<Keel> {
 export async function setPaused(r: Request, paused: boolean): Promise<void> {
   await r(`${deploymentPath(NAMESPACE, DEPLOYMENT)}/scale`, merge({ spec: { replicas: paused ? 0 : 1 } }));
 }
+
+// --- the webhook login ----------------------------------------------------------------------
+
+export const LOGIN_SECRET = 'keel-auth';
+const USER_KEY = 'BASIC_AUTH_USER';
+const PASSWORD_KEY = 'BASIC_AUTH_PASSWORD';
+const secretsPath = `/api/v1/namespaces/${NAMESPACE}/secrets`;
+
+export interface Login {
+  user: string;
+  password: string;
+}
+
+export interface SavedLogin extends Login {
+  /** Of the Secret; '' when there is none yet. */
+  resourceVersion: string;
+}
+
+export interface LoginState {
+  saved: SavedLogin;
+  /** false: Keel answers webhooks without asking for the login. */
+  required: boolean;
+}
+
+function decode(base64: string | undefined): string {
+  return new TextDecoder().decode(Uint8Array.from(atob(base64 ?? ''), c => c.charCodeAt(0)));
+}
+
+const toLogin = (secret: any): SavedLogin => ({
+  user: decode(secret?.data?.[USER_KEY]),
+  password: decode(secret?.data?.[PASSWORD_KEY]),
+  resourceVersion: secret?.metadata?.resourceVersion ?? '',
+});
+
+/** Throws when Keel's Deployment takes its login from anywhere else: saving here would change nothing. */
+export async function readLogin(r: Request): Promise<LoginState> {
+  const d = await r(deploymentPath(NAMESPACE, DEPLOYMENT));
+  const containers = (d?.spec?.template?.spec?.containers ?? []) as any[];
+  const env = (containers.find(c => c.name === CONTAINER)?.env ?? []) as any[];
+  const entry = (name: string) => env.find(e => e.name === name);
+  for (const key of [USER_KEY, PASSWORD_KEY]) {
+    const ref = entry(key)?.valueFrom?.secretKeyRef;
+    if (ref?.name !== LOGIN_SECRET || ref?.key !== key)
+      throw new Error(`Deployment keel/keel does not take ${key} from Secret ${LOGIN_SECRET}, so its login cannot be changed here.`);
+  }
+  let secret: any = null;
+  try {
+    secret = await r(`${secretsPath}/${LOGIN_SECRET}`);
+  } catch (e) {
+    if (!isNotFound(e)) throw e;
+  }
+  return { saved: toLogin(secret), required: /^(1|t|true)$/i.test(entry('AUTHENTICATED_WEBHOOKS')?.value ?? '') };
+}
+
+/** Why a caller could not sign in with this (HTTP Basic: no colon in the user), or null. */
+export function checkLogin({ user, password }: Login): string | null {
+  if (!user || !password) return 'Enter a user and a password.';
+  if (user.includes(':')) return 'The user cannot contain a colon.';
+  if ([user, password].some(v => v !== v.trim())) return 'Remove the spaces at the start or end.';
+  return null;
+}
+
+/** 48 hex characters, safe in a URL and in any webhook form. */
+export function generatePassword(): string {
+  return [...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Keel uses it from its next start. Carries the resourceVersion that was read, so a login changed
+ * by someone else meanwhile is not overwritten.
+ */
+export async function writeLogin(r: Request, { user, password }: Login, resourceVersion: string): Promise<SavedLogin> {
+  const stringData = { [USER_KEY]: user, [PASSWORD_KEY]: password };
+  return toLogin(
+    resourceVersion
+      ? await r(`${secretsPath}/${LOGIN_SECRET}`, merge({ metadata: { resourceVersion }, stringData }))
+      : await r(
+          secretsPath,
+          json('POST', { apiVersion: 'v1', kind: 'Secret', type: 'Opaque', metadata: { name: LOGIN_SECRET, namespace: NAMESPACE }, stringData })
+        )
+  );
+}
+
+export const restartKeel = (r: Request) => restart(r, { namespace: NAMESPACE, name: DEPLOYMENT });
 
 // --- apps ---------------------------------------------------------------------------------
 
@@ -251,7 +338,7 @@ async function keelMay(r: Request, attributes: Record<string, string>): Promise<
   return review?.status?.allowed === true;
 }
 
-/** Asks the API server what Keel's ServiceAccount may do. Never reads a Secret. */
+/** Asks the API server what Keel's ServiceAccount may do, without reading any pull secret. */
 export async function checkAccess(r: Request, a: App): Promise<Access> {
   try {
     const checks = [
@@ -403,7 +490,7 @@ export async function turnOff(r: Request, app: App): Promise<void> {
 }
 
 /** What `kubectl rollout restart` does. */
-export async function restart(r: Request, app: App, now = new Date()): Promise<void> {
+export async function restart(r: Request, app: Pick<App, 'namespace' | 'name'>, now = new Date()): Promise<void> {
   await r(
     deploymentPath(app.namespace, app.name),
     strategic({ spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': now.toISOString() } } } } })
@@ -508,7 +595,7 @@ export async function whyNotRunning(r: Request): Promise<string | null> {
     const waiting = ((pod.status?.containerStatuses ?? []) as any[]).find(c => c.name === CONTAINER)?.state?.waiting;
     if (!waiting?.reason || waiting.reason === 'ContainerCreating') continue;
     const detail = [waiting.reason, waiting.message].filter(Boolean).join(': ');
-    return /keel-auth/.test(waiting.message ?? '') ? `The webhook password is not set (Secret keel-auth). ${detail}` : detail;
+    return /keel-auth/.test(waiting.message ?? '') ? `Keel waits for its webhook login. Set it with the Webhook login button. ${detail}` : detail;
   }
   return null;
 }
