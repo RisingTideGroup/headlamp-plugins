@@ -483,7 +483,7 @@ spec:
         New-Process
         foreach ($ns in $TunnelNs, 'headlamp') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
         Objects $taken.Replace((Secret64 theirs), (Secret64 (Token $Account)))
-        $null = Invoke-Kube 'patch', 'deployment/cloudflared', '-n', $TunnelNs, '-p', '{"spec":{"replicas":3}}'
+        $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=3'
         $script:TheirsBefore = & $theirs
     }
     function Get-Settings { $s = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data; "$($s.CLOUDFLARE_ACCOUNT_ID) $($s.TUNNEL_ID) $($s.TUNNEL_NAME) $($s.TUNNEL_ADOPT)" }
