@@ -1,0 +1,34 @@
+{
+  "name": "stack-upgrade",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headlamp plugin: upgrades what deploy/install.yaml installed (Headlamp, the tunnel manager, cloudflared, Keel and their definitions) to the latest build, over the Kubernetes API alone.",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "tsc": "tsc -p tsconfig.json",
+    "lint": "oxlint --deny-warnings"
+  },
+  "keywords": [
+    "headlamp",
+    "headlamp-plugin",
+    "kubernetes",
+    "upgrade"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RisingTideGroup/headlamp-plugins",
+    "directory": "plugins/stack-upgrade"
+  },
+  "devDependencies": {
+    "@mui/material": "5.18.0",
+    "@types/react": "18.3.31",
+    "esbuild": "0.28.2",
+    "oxlint": "1.98.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2",
+    "yaml": "2.9.1"
+  }
+}
