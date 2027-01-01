@@ -34,7 +34,8 @@ does it there, and nothing else on the page needs it. It needs `cluster-admin`.
 - Every change shows its YAML lines, and which hostnames it opens or cuts off, before it is sent. A
   policy that somebody changed meanwhile is not touched.
 - Kubernetes policies have no order and no deny rules, so each rule is an **Allow** row. **Block** is the
-  last row, for what no rule allows. A rule that the policies at its other end still stop reads **Half
+  indented row below them, for what no rule allows. A rule that changes nothing, because a wider one
+  allows the same, and a **Block** that an allow-all undoes say so. A rule that the policies at its other end still stop reads **Half
   open**; **Open fully** adds the rule that is missing there.
 - **Allow** and **Add rule** add a rule to the policy that blocks the way if that policy covers those pods alone.
   If it covers others too, such as a `default-deny`, the rule would open the path for them as well;

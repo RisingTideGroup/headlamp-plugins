@@ -33,6 +33,7 @@ import {
   effect,
   End,
   INTERNET_ZONE,
+  inShort,
   isBlock,
   isBlocked,
   isOpen,
@@ -207,6 +208,22 @@ function PlanDialog({ plan, c, paths, onClose }: { plan: Plan; c: Cluster; paths
 }
 
 const PRIMARY = { fontWeight: 500 };
+
+/** In words what a direction comes down to. */
+function Summary({ label, rows }: { label: string; rows: Row[] }) {
+  const { state, allows, half } = inShort(rows);
+  const [text, color] = state === 'open' ? ['open', 'success.main'] : state === 'partly' ? ['blocked for some apps', 'warning.main'] : ['blocked', 'error.main'];
+  return (
+    <Typography component="span" variant="body2" color="text.secondary" sx={{ ml: 2 }}>
+      {label}:{' '}
+      <Typography component="span" variant="body2" color={color}>
+        {text}
+      </Typography>
+      {state !== 'open' && allows > 0 && `, except ${allows} ${allows > 1 ? 'rules' : 'rule'}`}
+      {half > 0 && `, ${half} half open`}
+    </Typography>
+  );
+}
 
 function EndCell({ ends }: { ends: End[] }) {
   return (
@@ -452,6 +469,7 @@ export function PoliciesTab({ d }: { d: Data }) {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [action, setAction] = useState('');
+  const [closed, setClosed] = useState<string[]>([]);
   const c = d.cluster;
   if (!c) return <Loader title="Reading the network policies" />;
   if (c.unread.length) {
@@ -496,9 +514,10 @@ export function PoliciesTab({ d }: { d: Data }) {
   const used = names.filter(n => n === from || n === to || c.netpols.some(p => p.metadata.namespace === n) || paths.some(p => p.to!.namespace === n || p.from.namespace === n));
   const filtered = !!(from || to || action);
   const groups = (all ? names : used)
-    .map(ns => ({
-      ns,
-      rows: [...rowsOf(c, ns, 'Ingress'), ...rowsOf(c, ns, 'Egress')].filter(r => inZone(r.zones.from, from) && inZone(r.zones.to, to) && (!action || (action === 'Half' ? !!r.otherSide : r.action === action))),
+    .map(ns => ({ ns, into: rowsOf(c, ns, 'Ingress'), out: rowsOf(c, ns, 'Egress') }))
+    .map(g => ({
+      ...g,
+      rows: [...g.into, ...g.out].filter(r => inZone(r.zones.from, from) && inZone(r.zones.to, to) && (!action || (action === 'Half' ? !!r.otherSide : r.action === action))),
     }))
     .filter(g => g.rows.length);
   const foreign = unchecked(c);
@@ -513,14 +532,33 @@ export function PoliciesTab({ d }: { d: Data }) {
   );
   const zoneOptions: [string, string][] = [['', 'Anywhere'], [INTERNET_ZONE, 'Internet'], ...names.map((n): [string, string] => [n, n])];
 
-  function ruleRow(ns: string, r: Row) {
+  function ruleRow(ns: string, r: Row, all: Row[]) {
+    const { allows } = inShort(all);
+    const under = r.action === 'Block' && all.some(x => x.index !== null);
+    const block = r.action === 'Block';
+    const beaten = r.beatenBy?.metadata.name;
+    const colour = beaten ? 'divider' : block ? 'error.main' : r.otherSide?.all ? 'warning.main' : 'success.main';
+    const note = beaten
+      ? block
+        ? `No effect: ${beaten} allows everything`
+        : `Changes nothing: ${beaten} already allows this`
+      : block
+      ? allows
+        ? `The ${allows > 1 ? `${allows} Allow rules win` : 'Allow rule wins'} over this; the rest is blocked`
+        : 'No rule gets past this'
+      : '';
     const [policy] = r.policies;
     const into = r.direction === 'Ingress';
     const half = r.otherSide?.all;
     const waiting = r.otherSide?.apps.map(a => `${a.name} in ${a.namespace}`) ?? [];
     return (
-      <TableRow key={`${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index}`} data-rule={`${ns} ${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index ?? ''}`.trim()} hover>
-        <TableCell sx={{ whiteSpace: 'nowrap' }}>{stateLabel(half ? 'Half open' : r.action)}</TableCell>
+      <TableRow key={`${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index}`} data-rule={`${ns} ${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index ?? ''}`.trim()} data-beaten={beaten} hover>
+        <TableCell sx={{ whiteSpace: 'nowrap', borderLeft: 4, borderLeftColor: colour }}>
+          <Box component="span" sx={{ pl: under ? 2 : 0, opacity: beaten ? 0.5 : 1 }}>
+            {under && '↳ '}
+            {stateLabel(half ? 'Half open' : r.action)}
+          </Box>
+        </TableCell>
         <TableCell>{into ? 'In' : 'Out'}</TableCell>
         <EndCell ends={r.from} />
         <EndCell ends={r.to} />
@@ -534,6 +572,11 @@ export function PoliciesTab({ d }: { d: Data }) {
                 </span>
               ))
             : 'No policy'}
+          {note && (
+            <Typography variant="body2" color="text.secondary">
+              {note}
+            </Typography>
+          )}
           {waiting.length > 0 && (
             <Typography variant="body2" color="text.secondary">
               Still blocked {into ? 'going out of' : 'coming into'} {waiting.length > 3 ? `${waiting.length} apps` : waiting.join(', ')}
@@ -633,6 +676,12 @@ export function PoliciesTab({ d }: { d: Data }) {
               </Button>
             )}
             <Box sx={{ flexGrow: 1 }} />
+            <Button size="small" disabled={!closed.length} onClick={() => setClosed([])}>
+              Expand all
+            </Button>
+            <Button size="small" disabled={groups.every(g => closed.includes(g.ns))} onClick={() => setClosed(names)}>
+              Collapse all
+            </Button>
             <Button
               variant="contained"
               disabled={blind}
@@ -645,8 +694,8 @@ export function PoliciesTab({ d }: { d: Data }) {
             </Button>
           </Stack>
           <Typography variant="body2" color="text.secondary">
-            The order of rules does not matter: whatever an Allow matches gets through, and Block is what happens to the rest. Inside the cluster both ends have a say, so a connection needs an Allow
-            going out and one coming in wherever that end has a Block.
+            An Allow always wins over a Block, in any order: Block is what happens to the rest. Inside the cluster both ends have a say, so a connection needs an Allow going out and one coming in
+            wherever that end has a Block.
           </Typography>
           <Table size="small" sx={{ '& td': { verticalAlign: 'top' } }}>
             <TableHead>
@@ -657,13 +706,23 @@ export function PoliciesTab({ d }: { d: Data }) {
               </TableRow>
             </TableHead>
             <TableBody>
-              {groups.map(({ ns, rows }) => (
+              {groups.map(({ ns, rows, into, out }) => (
                 <Fragment key={ns}>
                   <TableRow data-namespace={ns} sx={{ bgcolor: 'action.hover' }}>
-                    <TableCell colSpan={4}>
-                      <b>{ns}</b>
+                    <TableCell colSpan={5} sx={{ py: 0 }}>
+                      <Button
+                        size="small"
+                        color="inherit"
+                        aria-expanded={!closed.includes(ns)}
+                        sx={{ textTransform: 'none', fontWeight: 700, minWidth: 0 }}
+                        onClick={() => setClosed(closed.includes(ns) ? closed.filter(n => n !== ns) : [...closed, ns])}
+                      >
+                        {closed.includes(ns) ? '▸' : '▾'}&nbsp; {ns}
+                      </Button>
+                      <Summary label="In" rows={into} />
+                      <Summary label="Out" rows={out} />
                     </TableCell>
-                    <TableCell colSpan={3} align="right" sx={{ py: 0 }}>
+                    <TableCell colSpan={2} align="right" sx={{ py: 0 }}>
                       {planClean(c, ns).length > 0 && (
                         <Button
                           size="small"
@@ -674,7 +733,7 @@ export function PoliciesTab({ d }: { d: Data }) {
                       )}
                     </TableCell>
                   </TableRow>
-                  {rows.map(r => ruleRow(ns, r))}
+                  {!closed.includes(ns) && rows.map(r => ruleRow(ns, r, r.direction === 'Ingress' ? into : out))}
                 </Fragment>
               ))}
             </TableBody>

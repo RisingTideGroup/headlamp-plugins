@@ -337,6 +337,8 @@ export interface Row {
   index: number | null;
   /** Apps at the other end whose own policies still stop this; `all`: every one, so the rule alone opens nothing. */
   otherSide: { all: boolean; apps: { namespace: string; name: string }[]; policies: any[] } | null;
+  /** A policy that makes this row change nothing: it allows the same and more, or, for a Block, everything. */
+  beatenBy: any | null;
   /** The namespaces at either end, and INTERNET; null: any. */
   zones: { from: string[] | null; to: string[] | null };
 }
@@ -364,10 +366,31 @@ function otherSide(c: Cluster, policy: any, d: Direction, rule: any): Row['other
   return stopped.size ? { all: !open && !outside, apps: [...stopped.keys()].map(k => ({ namespace: k.split('/')[0], name: k.split('/')[1] })), policies: union([...stopped.values()]) } : null;
 }
 
+const like = (a: any, b: any) => toYaml(a ?? {}).join() === toYaml(b ?? {}).join();
+const noPeer = (rule: any, d: Direction) => !peersOf(rule, d).length;
+
+/** Does rule `b` allow all that rule `a` does? By what they say, not by the pods of this moment; in doubt, no. */
+function within(a: { policy: any; rule: any }, b: { policy: any; rule: any }, d: Direction): boolean {
+  const pods = (x: any, y: any) => everything(y) || like(x, y);
+  const peer = (x: any, y: any) => {
+    if (x.ipBlock || y.ipBlock) return !!x.ipBlock && !!y.ipBlock && (like(x.ipBlock, y.ipBlock) || (y.ipBlock.cidr === EVERYWHERE && !y.ipBlock.except?.length && !x.ipBlock.cidr.includes(':')));
+    const where = y.namespaceSelector ? everything(y.namespaceSelector) || (!!x.namespaceSelector && like(x.namespaceSelector, y.namespaceSelector)) : !x.namespaceSelector;
+    return where && pods(x.podSelector, y.podSelector);
+  };
+  const port = (x: any, y: any) =>
+    (x.protocol ?? 'TCP') === (y.protocol ?? 'TCP') &&
+    (y.port === undefined || x.port === y.port && !x.endPort && !y.endPort || (typeof x.port === 'number' && typeof y.port === 'number' && x.port >= y.port && (x.endPort ?? x.port) <= (y.endPort ?? y.port)));
+  return (
+    pods(a.policy.spec?.podSelector, b.policy.spec?.podSelector) &&
+    (noPeer(b.rule, d) || (!noPeer(a.rule, d) && peersOf(a.rule, d).every(x => peersOf(b.rule, d).some(y => peer(x, y))))) &&
+    (!b.rule.ports?.length || (!!a.rule.ports?.length && a.rule.ports.every((x: any) => b.rule.ports.some((y: any) => port(x, y)))))
+  );
+}
+
 /**
  * What a namespace lets in or out, as a firewall would list it. Policies have no order and no deny
  * rules: every rule is an Allow, and a pod that any policy covers loses the rest. That rest is the
- * Block row at the end; for pods that no policy covers it is an Allow row.
+ * Block row after them; for pods that no policy covers it is an Allow row.
  */
 export function rowsOf(c: Cluster, namespace: string, d: Direction): Row[] {
   const here = workloads(c).filter(w => w.namespace === namespace);
@@ -381,6 +404,7 @@ export function rowsOf(c: Cluster, namespace: string, d: Direction): Row[] {
     policies: [],
     index: null,
     otherSide: null,
+    beatenBy: null,
     zones: d === 'Ingress' ? { from: null, to: [namespace] } : { from: [namespace], to: null },
     ...rest,
   });
@@ -392,8 +416,10 @@ export function rowsOf(c: Cluster, namespace: string, d: Direction): Row[] {
       : everything(x.namespaceSelector)
       ? null
       : Object.keys(c.namespaces).filter(n => selects(x.namespaceSelector, { [NS_NAME]: n, ...c.namespaces[n] }));
-  const rules = policies.flatMap(policy =>
-    rulesOf(policy, d).map((rule, index) => {
+  const every = policies.flatMap(policy => rulesOf(policy, d).map((rule, index) => ({ policy, rule, index })));
+  // Of two that say the same, the first one counts.
+  const beats = (b: number, a: number) => a !== b && within(every[a], every[b], d) && (b < a || !within(every[b], every[a], d));
+  const rules = every.map(({ policy, rule, index }, i) => {
       const selector = policy.spec?.podSelector;
       const peers = peersOf(rule, d).map(x => peerEnd(c, x, namespace));
       const zones = peersOf(rule, d).map(zoneOf);
@@ -403,23 +429,34 @@ export function rowsOf(c: Cluster, namespace: string, d: Direction): Row[] {
         policies: [policy],
         index,
         otherSide: otherSide(c, policy, d, rule),
+        beatenBy: every.find((_, j) => beats(j, i))?.policy ?? null,
         zones: d === 'Ingress' ? { from: other, to: [namespace] } : { from: [namespace], to: other },
       });
-    })
-  );
+  });
   const wide = policies.filter(p => everything(p.spec?.podSelector));
   const covered = here.filter(w => limiting(c, d, w).length);
   const free = here.filter(w => !limiting(c, d, w).length);
   const some = (l: Workload[], all: boolean): End => ({ app: all ? 'all apps' : distinct(l.map(w => w.name)).join(', '), selector: '' });
   const rest: Row[] = [];
-  if (free.length || (!here.length && !wide.length)) rest.push(row('Allow', some(free, !covered.length), [{ app: 'anything', selector: '' }], {}));
   if (covered.length || wide.length) {
     // The ones that only close say it best.
     const by = wide.length ? wide : union(covered.map(w => limiting(c, d, w)));
     const closing = by.filter(p => !rulesOf(p, d).length);
-    rest.push(row('Block', some(covered, !free.length), [{ app: rules.length ? 'anything else' : 'anything', selector: '' }], { policies: closing.length ? closing : by }));
+    const open = every.filter(x => noPeer(x.rule, d) && !x.rule.ports?.length).map(x => x.policy);
+    const openFor = (w: Workload) => open.find(p => selects(p.spec?.podSelector, w.labels));
+    // Pods that come later count too, where a policy covers them already.
+    const beatenBy = open.find(p => everything(p.spec?.podSelector)) ?? (!wide.length && covered.every(openFor) ? openFor(covered[0]) : null);
+    rest.push(row('Block', some(covered, !free.length), [{ app: rules.length ? 'anything else' : 'anything', selector: '' }], { policies: closing.length ? closing : by, beatenBy }));
   }
+  if (free.length || (!here.length && !wide.length)) rest.push(row('Allow', some(free, !covered.length), [{ app: 'anything', selector: '' }], {}));
   return [...rules, ...rest];
+}
+/** One direction of a namespace in a few words. */
+export function inShort(rows: Row[]): { state: 'open' | 'partly' | 'blocked'; allows: number; half: number } {
+  const block = rows.find(x => x.action === 'Block' && !x.beatenBy);
+  const allows = rows.filter(x => x.index !== null && !x.beatenBy);
+  const half = allows.filter(x => x.otherSide?.all).length;
+  return { state: !block ? 'open' : rows.some(x => x.action === 'Allow' && x.index === null) ? 'partly' : 'blocked', allows: allows.length - half, half };
 }
 /** Is there a pod, or could one come, that anything can connect to? */
 export const isOpen = (c: Cluster, namespace: string) => rowsOf(c, namespace, 'Ingress').some(r => r.action === 'Allow' && !r.policies.length);

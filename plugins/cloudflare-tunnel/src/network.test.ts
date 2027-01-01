@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Connector, Request } from './api';
-import { after, apply, Change, Cluster, deployedBy, diffOf, effect, isBlocked, isOpen, networkNote, parsePort, Path, pathOf, pathsOf, peersIn, Pick, planAllow, planBlock, planClean, planEdit, planOtherSide, planRule, planUnblock, portsIn, portText, readCluster, rowsOf, unchecked, withoutRule } from './network';
+import { after, apply, Change, Cluster, deployedBy, diffOf, effect, inShort, isBlocked, isOpen, networkNote, parsePort, Path, pathOf, pathsOf, peersIn, Pick, planAllow, planBlock, planClean, planEdit, planOtherSide, planRule, planUnblock, portsIn, portText, readCluster, rowsOf, unchecked, withoutRule } from './network';
 
 const NS = 'kubernetes.io/metadata.name';
 const ns = (name: string) => ({ namespaceSelector: { matchLabels: { [NS]: name } } });
@@ -113,7 +113,7 @@ describe('the rule table', () => {
 
   it('has one row per rule, then what happens to the rest', () => {
     const c = cluster([egress, policy('public', 'web-in', { podSelector: { matchLabels: { app: 'web' } }, ingress: [{ from: [{ namespaceSelector: {} }], ports: [{ port: 8080 }, { protocol: 'UDP', port: 8080 }] }] })]);
-    expect(say(c, 'public', 'Ingress')).toEqual(['Allow all apps@any namespace > web TCP/UDP 8080 web-in', 'Allow anything > admin any', 'Block anything else > web any web-in']);
+    expect(say(c, 'public', 'Ingress')).toEqual(['Allow all apps@any namespace > web TCP/UDP 8080 web-in', 'Block anything else > web any web-in', 'Allow anything > admin any']);
     expect(say(c, 'cloudflared', 'Egress')).toEqual([
       'Allow cloudflared > the internet TCP/UDP 7844, TCP 443 cloudflared-egress',
       'Allow cloudflared > web@public TCP 8080 cloudflared-egress',
@@ -129,6 +129,32 @@ describe('the rule table', () => {
     expect(say(c, 'public', 'Ingress').pop()).toBe('Block anything else > all apps any default-deny');
     expect(say(c, 'empty', 'Ingress')).toEqual(['Block anything > all apps any default-deny']);
     expect([isOpen(c, 'public'), isOpen(c, 'empty'), isOpen(c, 'headlamp')]).toEqual([false, false, true]);
+  });
+
+  it('finds the rules that change nothing, and a Block that an Allow undoes', () => {
+    const p = (name: string, ingress: object[], podSelector: object = {}) => policy('public', name, { podSelector, ingress });
+    const web = { matchLabels: { app: 'web' } };
+    const beaten = (...l: unknown[]) => rowsOf(cluster(l), 'public', 'Ingress').map(r => `${r.action} ${r.beatenBy?.metadata.name ?? '-'}`);
+    const edge = { from: [ns('edge')], ports: [{ port: 8080 }] };
+    // Wider by namespace, by pods, by port; each alone is enough, and the wider one stays.
+    for (const wide of [{ from: [{ namespaceSelector: {} }], ports: [{ port: 8080 }] }, { from: [ns('edge')] }, { from: [ns('edge')], ports: [{ port: 8000, endPort: 8100 }] }]) expect(beaten(p('a', [edge], web), p('b', [wide]))).toEqual(['Allow b', 'Allow -', 'Block -']);
+    expect(beaten(p('a', [edge]), p('b', [edge]))).toEqual(['Allow -', 'Allow a', 'Block -']);
+    // Not the same: other pods, another port, one of two sources, an address, the own namespace.
+    for (const other of [p('b', [edge], web), p('b', [{ ...edge, ports: [{ port: 9090 }] }]), p('b', [{ ...edge, ports: [{ protocol: 'UDP', port: 8080 }] }]), p('b', [{ from: [INTERNET] }]), p('b', [{ from: [{ podSelector: {} }] }])]) expect(beaten(p('a', [{ from: [ns('edge'), ns('headlamp')], ports: [{ port: 8080 }] }]), other)[0]).toBe('Allow -');
+    expect(beaten(deny('public', 'Ingress'), p('all', [{}]))).toEqual(['Allow -', 'Block all']);
+    expect(beaten(deny('public', 'Ingress'), p('all', [{}], web))).toEqual(['Allow -', 'Block -']);
+    expect(beaten(p('all', [{}], web))).toEqual(['Allow -', 'Block all', 'Allow -']);
+  });
+
+  it('sums a direction up', () => {
+    const of = (...l: unknown[]) => inShort(rowsOf(cluster(l), 'public', 'Ingress'));
+    const edge = (sel: object) => policy('public', 'in', { podSelector: sel, ingress: [{ from: [ns('edge')] }, { from: [ns('edge')], ports: [{ port: 1 }] }] });
+    expect(of()).toEqual({ state: 'open', allows: 0, half: 0 });
+    expect(of(deny('public', 'Ingress'))).toEqual({ state: 'blocked', allows: 0, half: 0 });
+    expect(of(edge({}))).toEqual({ state: 'blocked', allows: 1, half: 0 });
+    expect(of(edge({ matchLabels: { app: 'web' } }))).toEqual({ state: 'partly', allows: 1, half: 0 });
+    expect(of(edge({}), deny('edge', 'Egress'))).toEqual({ state: 'blocked', allows: 0, half: 1 });
+    expect(of(deny('public', 'Ingress'), policy('public', 'all', { podSelector: {}, ingress: [{}] })).state).toBe('open');
   });
 
   it('says when an Allow opens nothing, because the other end blocks it', () => {
