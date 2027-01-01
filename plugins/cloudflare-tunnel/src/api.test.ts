@@ -388,7 +388,7 @@ describe("the stack's own isolation", () => {
 
 describe('bringing a tunnel in', () => {
   const svc = (namespace: string, name: string, port: number, clusterIP = '10.0.0.1') => ({ metadata: { namespace, name }, spec: { clusterIP, ports: [{ port }] } });
-  const cluster: Cluster = { services: [svc('edge', 'shop', 80), svc('b', 'portal', 443, '10.0.0.2'), svc('b', 'db', 5432, '10.0.0.3')], netpols: [], namespaces: {} };
+  const cluster: Cluster = { services: [svc('edge', 'shop', 80), svc('b', 'portal', 443, '10.0.0.2'), svc('b', 'db', 5432, '10.0.0.3')], netpols: [], deployments: [], namespaces: {} };
   const as = (service: string, originRequest?: Record<string, unknown>, c = cluster, ns = 'edge') =>
     toRule({ hostname: 'App.example.org', service, ...(originRequest ? { originRequest } : {}) }, c, ns, zones);
 
@@ -413,7 +413,7 @@ describe('bringing a tunnel in', () => {
     const from = (peer: object) => ({ metadata: { namespace: 'edge', name: 'f' }, spec: { podSelector: {}, ingress: [{ from: [peer] }] } });
     const closed = { ...cluster, netpols: [shut] };
     const { service } = as('http://shop', undefined, closed).rule!;
-    const blocked = (netpols: unknown[], namespaces = {}) => blockedFrom(service, ['cloudflare-tunnel', 'cf'], { ...cluster, netpols, namespaces });
+    const blocked = (netpols: unknown[], namespaces = {}) => blockedFrom(service, ['cloudflare-tunnel', 'cf'], { ...cluster, netpols, namespaces }).map(b => b.from);
     expect(blocked([])).toEqual([]);
     expect(blocked([shut])).toEqual(['cloudflare-tunnel', 'cf']);
     expect(blocked([shut, isolationPolicy('edge')])).toEqual(['cf']);
@@ -421,8 +421,34 @@ describe('bringing a tunnel in', () => {
     expect(blocked([shut, from({ namespaceSelector: { matchExpressions: [{ key: 'role', operator: 'In', values: ['tunnel'] }] } })], { cf: { role: 'tunnel' } })).toEqual(['cloudflare-tunnel']);
     expect(blocked([shut, from({ namespaceSelector: {} })])).toEqual([]);
     const c = (tunnelId: string, namespace: string) => ({ tunnelId, namespace, replicas: 1 }) as Connector;
-    expect(networkNote(service, T1, [c(T1, 'cf'), c(T2, 'other')], closed)).toMatch(/in edge blocks traffic from cf, where/);
+    expect(networkNote(service, T1, [c(T1, 'cf'), c(T2, 'other')], closed)).toMatch(/blocks the cloudflared in cf \(policy in edge\)/);
     expect(networkNote(service, T1, [], closed)).toBe('');
+  });
+
+  it("sees what Headlamp's own isolation, or a limit on the tunnel's namespace, blocks", () => {
+    const labels = { 'app.kubernetes.io/name': 'headlamp', 'app.kubernetes.io/part-of': 'headlamp-plugins' };
+    const dep = (namespace: string, l: object, image: string) => ({ metadata: { namespace }, spec: { template: { metadata: { labels: l }, spec: { containers: [{ image }] } } } });
+    const at = (netpols: unknown[]): Cluster => ({
+      services: [{ metadata: { namespace: 'headlamp', name: 'headlamp' }, spec: { selector: { 'app.kubernetes.io/name': 'headlamp' } } }],
+      deployments: [dep('headlamp', labels, 'headlamp'), dep('cloudflared', { app: 'cf' }, 'cloudflare/cloudflared')],
+      namespaces: {},
+      netpols,
+    });
+    const isolated = (tunnels?: string[]) => stackFor(tunnels).find(s => s.id === 'headlamp')!.policies.filter(p => p.kind === 'NetworkPolicy');
+    const blocked = (netpols: unknown[]) => blockedFrom(serviceUrl('headlamp', 'headlamp', 4466), ['cloudflare-tunnel', 'cloudflared'], at(netpols));
+    // Switched on before the tunnels could run elsewhere.
+    expect(blocked(isolated())).toEqual([{ from: 'cloudflared', by: 'headlamp' }]);
+    expect(blocked(isolated(['cloudflare-tunnel', 'cloudflared']))).toEqual([]);
+    const limit = (podSelector: object, to: object[]) => [{ metadata: { namespace: 'cloudflared' }, spec: { podSelector, policyTypes: ['Egress'], egress: [{ to }] } }];
+    expect(blocked(limit({}, [{ ipBlock: { cidr: '0.0.0.0/0', except: ['10.0.0.0/8'] } }]))).toEqual([{ from: 'cloudflared', by: 'cloudflared' }]);
+    expect(blocked(limit({}, [{ namespaceSelector: {} }]))).toEqual([]);
+    expect(blocked(limit({ matchLabels: { app: 'other' } }, []))).toEqual([]);
+  });
+
+  it('offers to let a tunnel in where Headlamp was isolated before it came', async () => {
+    const policy = stackFor().find(s => s.id === 'headlamp')!.policies.find(p => p.kind === 'NetworkPolicy');
+    const { request } = fake({ '/api/v1/namespaces': { items: [{ metadata: { name: 'headlamp' } }] }, '/apis/networking.k8s.io/v1/networkpolicies': { items: [policy] } });
+    expect((await listIsolation(request, ['cloudflare-tunnel', 'cloudflared'])).stack[0]).toMatchObject({ on: true, missing: ['cloudflared'] });
   });
 
   it('does not save a rule whose settings the installed definition drops', async () => {

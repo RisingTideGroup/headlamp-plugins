@@ -802,16 +802,19 @@ export function throughTunnel(host: string, routes: TunnelRoute[]): boolean {
 export interface Cluster {
   services: any[];
   netpols: any[];
+  /** For the labels of the pods that a policy chooses. */
+  deployments: any[];
   /** Their labels, by name: a policy can choose namespaces by any of them. */
   namespaces: Record<string, Record<string, string>>;
 }
 export async function readCluster(r: Request): Promise<Cluster> {
   // Policies only add a warning, so not being allowed to read them stops nothing.
   const optional = (path: string) => r(path).catch(() => null);
-  const [services, netpols, namespaces] = await Promise.all([r('/api/v1/services'), optional(NETPOLS), optional('/api/v1/namespaces')]);
+  const [services, netpols, namespaces, deployments] = await Promise.all([r('/api/v1/services'), optional(NETPOLS), optional('/api/v1/namespaces'), optional('/apis/apps/v1/deployments')]);
   return {
     services: services?.items ?? [],
     netpols: netpols?.items ?? [],
+    deployments: deployments?.items ?? [],
     namespaces: Object.fromEntries(((namespaces?.items ?? []) as any[]).map(n => [n.metadata.name, n.metadata.labels ?? {}])),
   };
 }
@@ -876,36 +879,64 @@ function selects(selector: any, labels: Record<string, string>): boolean {
   );
 }
 
-/**
- * The namespaces, of those that run a tunnel's cloudflared, that an app's network policies keep out.
- * Only what is certain: a policy that closes some pods, or opens up to some, is given the benefit of
- * the doubt. Cilium's own policies are not read.
- */
-export function blockedFrom(service: string, tunnels: string[], c: Cluster): string[] {
-  const namespace = parseService(service)?.namespace;
-  if (!namespace) return [];
-  const here = c.netpols.filter(p => p.metadata.namespace === namespace && (p.spec?.policyTypes ?? ['Ingress']).includes('Ingress'));
-  const closed = here.some(p => !Object.keys(p.spec?.podSelector?.matchLabels ?? {}).length && !(p.spec?.podSelector?.matchExpressions ?? []).length);
-  if (!closed) return [];
-  const admits = (from: string) =>
-    here.some(p =>
-      ((p.spec?.ingress ?? []) as any[]).some(
+/** The labels of the pods behind a Service, from its Deployments; the Service's own selector if it has none. */
+function podLabels(c: Cluster, namespace: string, selector: Record<string, string>): Record<string, string>[] {
+  const found = c.deployments
+    .filter(d => d.metadata.namespace === namespace)
+    .map(d => (d.spec?.template?.metadata?.labels ?? {}) as Record<string, string>)
+    .filter(l => selects({ matchLabels: selector }, l));
+  return found.length ? found : [selector];
+}
+
+/** Do the policies in `of` that cover these pods stop traffic with pods in `other`? */
+function stops(c: Cluster, direction: 'Ingress' | 'Egress', of: string, pods: Record<string, string>[], other: string): boolean {
+  const [rules, peers] = direction === 'Ingress' ? ['ingress', 'from'] : ['egress', 'to'];
+  const labels = { [NS_NAME]: other, ...c.namespaces[other] };
+  return pods.some(pod => {
+    const here = c.netpols.filter(
+      p =>
+        p.metadata.namespace === of &&
+        (p.spec?.policyTypes ?? ['Ingress', ...(p.spec?.egress ? ['Egress'] : [])]).includes(direction) &&
+        selects(p.spec?.podSelector, pod)
+    );
+    const admits = here.some(p =>
+      ((p.spec?.[rules] ?? []) as any[]).some(
         rule =>
-          !(rule?.from ?? []).length ||
-          (rule.from as any[]).some(peer =>
-            peer.ipBlock ? true : peer.namespaceSelector ? selects(peer.namespaceSelector, { [NS_NAME]: from, ...c.namespaces[from] }) : from === namespace
+          !(rule?.[peers] ?? []).length ||
+          (rule[peers] as any[]).some(peer =>
+            // An address range with exceptions is "the internet, but not the cluster".
+            peer.ipBlock ? !peer.ipBlock.except?.length : peer.namespaceSelector ? selects(peer.namespaceSelector, labels) : other === of
           )
       )
     );
-  return tunnels.filter(t => !admits(t));
+    return here.length > 0 && !admits;
+  });
+}
+
+/**
+ * Of the namespaces that run a tunnel's cloudflared, those that network policies keep from an app:
+ * the app's own, or those of the cloudflared. Ports and pod selectors of a peer are given the
+ * benefit of the doubt, and Cilium's own policies are not read.
+ */
+export function blockedFrom(service: string, tunnels: string[], c: Cluster): { from: string; by: string }[] {
+  const to = parseService(service);
+  if (!to) return [];
+  const svc = c.services.find(s => s.metadata.namespace === to.namespace && s.metadata.name === to.name);
+  const app = podLabels(c, to.namespace, svc?.spec?.selector ?? {});
+  return tunnels.flatMap(from => {
+    const own = c.deployments.filter(d => d.metadata.namespace === from && isCloudflared(d)).map(d => d.spec?.template?.metadata?.labels ?? {});
+    if (from !== to.namespace && stops(c, 'Egress', from, own, to.namespace)) return [{ from, by: from }];
+    return stops(c, 'Ingress', to.namespace, app, from) ? [{ from, by: to.namespace }] : [];
+  });
 }
 
 /** One sentence about it, or nothing. */
 export function networkNote(service: string, tunnel: string, connectors: Connector[], c: Cluster | null): string {
-  const from = c ? blockedFrom(service, [...new Set(connectors.filter(x => x.tunnelId === tunnel && x.replicas > 0).map(x => x.namespace))], c) : [];
-  return from.length
-    ? `A network policy in ${parseService(service)!.namespace} blocks traffic from ${from.join(' and ')}, where this tunnel's cloudflared runs. The hostname probably does not load until it is let in.`
-    : '';
+  const serving = [...new Set(connectors.filter(x => x.tunnelId === tunnel && x.replicas > 0).map(x => x.namespace))];
+  const blocked = c ? blockedFrom(service, serving, c) : [];
+  if (!blocked.length) return '';
+  const where = blocked.map(b => `${b.from} (policy in ${b.by})`).join(' and ');
+  return `A network policy blocks the cloudflared in ${where}, which serves this tunnel. Requests it gets probably hang until the policy lets it through.`;
 }
 
 /** Create a TunnelRoute from Cloudflare's rule, or give an existing one Cloudflare's values. */

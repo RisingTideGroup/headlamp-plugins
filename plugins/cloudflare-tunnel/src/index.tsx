@@ -1014,7 +1014,7 @@ function CompareDialog({ d, first, onClose }: { d: Data; first: string; onClose:
                     </Typography>
                     {r.blocked.length > 0 && (
                       <Typography variant="body2" color="warning.main">
-                        A network policy seems to block {r.blocked.join(' and ')}, where this tunnel&apos;s cloudflared runs. It can be imported all the same.
+                        A network policy seems to block the cloudflared in {r.blocked.map(b => b.from).join(' and ')}, which serves this tunnel. It can be imported all the same.
                       </Typography>
                     )}
                   </Box>
