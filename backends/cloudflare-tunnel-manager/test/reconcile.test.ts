@@ -30,6 +30,7 @@ function world(opts: { tunnels?: Record<string, FakeTunnel>; settings?: { id?: s
   const w = {
     tunnels,
     routes: opts.routes ?? [],
+    listRoutes: async (): Promise<RouteSpec[]> => w.routes,
     settings: (opts.settings ?? [{ id: 't1', run: true }]).map((t) => ({ id: t.id ?? '', name: t.name ?? '', run: !!t.run })),
     dns: (opts.dns ?? []).map(([name, to, comment]) => ({ id: name, zoneId: 'z1', name, type: 'CNAME', content: `${to}.cfargotunnel.com`, comment })) as DnsRecord[],
     statuses: {} as Record<string, RouteStatus>,
@@ -41,7 +42,7 @@ function world(opts: { tunnels?: Record<string, FakeTunnel>; settings?: { id?: s
     dnsOf: (name: string) => w.dns.find((d) => d.name === name)?.content.split('.')[0],
     async go(seconds = 5, fix: Fix = {}) {
       w.at += seconds * 1000
-      const kube = { ...w.kube, listRoutes: async () => w.routes, setStatus: async (n: string, s: RouteStatus) => void (w.statuses[n] = s) } as Kube
+      const kube = { ...w.kube, listRoutes: w.listRoutes, setStatus: async (n: string, s: RouteStatus) => void (w.statuses[n] = s) } as Kube
       return reconcile({ accountId: 'a'.repeat(32), tunnels: w.settings, tunnelId: '', tunnelName: '', zones: ['example.org'], tokenSecretName: 's' }, cf, kube, undefined, fix, w.memory, w.at)
     },
   }
@@ -99,6 +100,31 @@ test('removing a route removes its rule and its (managed) DNS record', async () 
   await w.go()
   assert.deepEqual(w.hosts('t1'), ['a.example.org', '*'])
   assert.deepEqual(w.dns.map((d) => d.name), ['a.example.org'])
+})
+
+test('routes that cannot be read stop the pass with nothing changed; a list that is really empty still removes them', async () => {
+  const w = world({ tunnels: { t1: {} }, routes: [route('a'), route('b')] })
+  await w.go()
+  const was = structuredClone([w.tunnels, w.dns, w.store.secret])
+  w.writes.length = w.store.writes = 0
+  // From here on the real client reads the answer of the API server.
+  let answer: () => Response = () => new Response()
+  w.listRoutes = makeKube({ server: 'https://k', namespace: 'n', tokenFile: '/x' }, async () => answer(), () => 'sa').listRoutes
+  for (const [reply, why] of [
+    [() => new Response('404 page not found\n', { status: 404 }), /TunnelRoute definition .* is missing.*nothing was changed/],
+    [() => new Response('{"kind":"Status","code":404}', { status: 404 }), /TunnelRoute definition .* is missing/],
+    [() => new Response('{"items":[{"meta'), /not a list.*nothing was changed/],
+    [() => new Response('{}'), /not a list/],
+    [() => new Response('{"items":null}'), /not a list/],
+  ] as const) {
+    answer = reply
+    await assert.rejects(w.go(), why)
+    assert.deepEqual([w.writes, w.store.writes], [[], 0])
+    assert.deepEqual([w.tunnels, w.dns, w.store.secret], was)
+  }
+  answer = () => new Response('{"kind":"TunnelRouteList","items":[]}')
+  await w.go()
+  assert.deepEqual([w.hosts('t1'), w.dns], [['*'], []])
 })
 
 test('a tunnel keeps the routes it has, pass after pass, until somebody says otherwise', async () => {

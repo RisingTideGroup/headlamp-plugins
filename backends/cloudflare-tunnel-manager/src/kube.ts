@@ -123,12 +123,18 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
   const routesPath = `/apis/${GROUP}/${VERSION}/namespaces/${ns}/tunnelroutes`
 
   return {
+    /** Throws unless the answer is a list: whatever is missing from it loses its rules and DNS records. */
     async listRoutes(): Promise<RouteSpec[]> {
       const r = await call<{ items?: { metadata: { name: string }; spec?: { hostname?: string; service?: string; path?: string; tunnel?: string; originRequest?: Record<string, unknown> } }[] }>(
         'GET',
         routesPath,
       )
-      return (r.body?.items ?? []).map((i) => ({
+      if (r.status === 404) {
+        throw new Error(`the TunnelRoute definition (tunnelroutes.${GROUP}) is missing from the cluster, so the hostnames could not be read and nothing was changed`)
+      }
+      const items = r.body?.items
+      if (!Array.isArray(items)) throw new Error('the answer to listing the TunnelRoutes was not a list, so nothing was changed')
+      return items.map((i) => ({
         name: i.metadata.name,
         hostname: String(i.spec?.hostname ?? '').toLowerCase(),
         service: String(i.spec?.service ?? ''),
