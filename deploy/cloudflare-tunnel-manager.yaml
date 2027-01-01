@@ -13,11 +13,8 @@
 # saved (kubectl apply leaves a field alone that the bundle never set). The manager reads both
 # live every pass and runs unconfigured (reporting what is missing) until they are filled in.
 #
-# Routes may target only Services in namespaces labelled
-#   tunnel.risingtidegroup.github.io/exposable=true
-# (headlamp is, in namespaces.yaml). Any other is reported Invalid and left out of the tunnel.
-# Labelling needs `patch namespaces`, normally cluster-admin; cloudflared's NetworkPolicy
-# (network-policies.yaml) admits the same labelled namespaces.
+# A route may target a Service in any namespace (never an outside address, never the API server's
+# own Service), so whoever may create TunnelRoutes can publish any other Service in the cluster.
 # The token's permissions: Account → Cloudflare Tunnel: Edit; Zone → Zone: Read, DNS: Edit.
 #
 # A rule (Headlamp → Cloudflare Tunnel → Add Tunnel Rule, or kubectl):
@@ -25,7 +22,6 @@
 #   kind: TunnelRoute
 #   metadata: { name: portal, namespace: cloudflare-tunnel }
 #   spec: { hostname: portal.example.com, service: http://portal.apps.svc.cluster.local:3000 }
-#   (namespace apps must be labelled exposable)
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -129,23 +125,6 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: cloudflare-tun
 subjects:
   - { kind: ServiceAccount, name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
 ---
-# Which namespaces are labelled exposable. Without it the manager stops each pass before
-# changing the tunnel, so an upgrade applied out of order never drops a working route.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata: { name: cloudflare-tunnel-manager-namespaces }
-rules:
-  - apiGroups: [""]
-    resources: [namespaces]
-    verbs: [list]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata: { name: cloudflare-tunnel-manager-namespaces }
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cloudflare-tunnel-manager-namespaces }
-subjects:
-  - { kind: ServiceAccount, name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -190,27 +169,13 @@ spec:
 ---
 # The plugin's API (status; accounts, tunnels, zones from Cloudflare). Reached only through the
 # API server's service proxy — /api/v1/namespaces/cloudflare-tunnel/services/http:cloudflare-tunnel-manager:http/proxy/…
-# — so callers need RBAC services/proxy here; apiserver-egress.yaml admits nothing else.
+# — so the plugin's callers need RBAC services/proxy here. Nothing keeps other pods in the cluster from calling it.
 apiVersion: v1
 kind: Service
 metadata: { name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
 spec:
-  selector: { app.kubernetes.io/name: cloudflare-tunnel-manager }
+  selector: { app.kubernetes.io/name: cloudflare-tunnel-manager, app.kubernetes.io/part-of: headlamp-plugins }
   ports: [{ name: http, port: 8080, targetPort: http }]
----
-# Reaches the Cloudflare API (internet) and the API server (apiserver-egress.yaml).
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: { name: cloudflare-tunnel-manager-egress, namespace: cloudflare-tunnel }
-spec:
-  podSelector: { matchLabels: { app.kubernetes.io/name: cloudflare-tunnel-manager } }
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
-      ports: [{ protocol: TCP, port: 443 }]
 ---
 # For the people who use the Headlamp page (cluster-admin already has all of it). Not bound;
 # grant someone both:
@@ -248,11 +213,11 @@ rules:
     resourceNames: [cloudflared]
     verbs: [get, patch]
 ---
-# The rule form's Service picker: Services in every namespace, and which namespaces are exposable.
+# The rule form's Service picker: Services in every namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: cloudflare-tunnel-operator }
 rules:
   - apiGroups: [""]
-    resources: [services, namespaces]
+    resources: [services]
     verbs: [list]

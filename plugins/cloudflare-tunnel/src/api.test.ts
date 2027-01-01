@@ -11,7 +11,6 @@ import {
   routeName,
   saveSettings,
   saveToken,
-  getConnector,
   scaleConnector,
   serviceUrl,
   settingsData,
@@ -157,28 +156,17 @@ describe('rules', () => {
 describe('connector', () => {
   it('scales through the scale subresource, 0..10 only', async () => {
     const { request, calls, body } = fake();
-    await scaleConnector(request, 'cloudflared', 0);
+    await scaleConnector(request, 0);
     expect(calls[0].path).toBe('/apis/apps/v1/namespaces/cloudflare-tunnel/deployments/cloudflared/scale');
     expect(body(0)).toEqual({ spec: { replicas: 0 } });
-    await expect(scaleConnector(request, 'cloudflared', 11)).rejects.toThrow();
+    await expect(scaleConnector(request, 11)).rejects.toThrow();
     expect(calls).toHaveLength(1);
   });
 
-  it("takes the installer's own name before the usual one, which may be somebody else's tunnel", async () => {
-    const at = (names: string[], status = 404) => async (path: string) => {
-      const name = path.split('/').pop()!;
-      if (names.includes(name)) return { spec: { replicas: 2 }, status: { readyReplicas: 1 } };
-      throw Object.assign(new Error('no'), { status });
-    };
-    expect(await getConnector(at(['headlamp-cloudflared', 'cloudflared']))).toEqual({ name: 'headlamp-cloudflared', replicas: 2, ready: 1 });
-    expect((await getConnector(at(['cloudflared']))).name).toBe('cloudflared');
-    await expect(getConnector(at(['cloudflared'], 500))).rejects.toThrow();
-  });
-
   it('derives the tunnel state', () => {
-    expect(tunnelState({ name: 'cloudflared', replicas: 0, ready: 0 })).toBe('Stopped');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 0 })).toBe('Starting');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 1 })).toBe('Degraded');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 2 })).toBe('Running');
+    expect(tunnelState({ replicas: 0, ready: 0 })).toBe('Stopped');
+    expect(tunnelState({ replicas: 2, ready: 0 })).toBe('Starting');
+    expect(tunnelState({ replicas: 2, ready: 1 })).toBe('Degraded');
+    expect(tunnelState({ replicas: 2, ready: 2 })).toBe('Running');
   });
 });

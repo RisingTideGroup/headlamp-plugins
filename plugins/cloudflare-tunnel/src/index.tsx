@@ -89,12 +89,11 @@ function TunnelCard(props: {
   const running = !!connector && connector.replicas > 0;
 
   async function toggle() {
-    if (!connector) return;
     if (running && !window.confirm('Stop the tunnel? Every hostname on it goes offline until it is started again.')) return;
     setBusy(true);
     setError(null);
     try {
-      await scaleConnector(request, connector.name, running ? 0 : DEFAULT_REPLICAS);
+      await scaleConnector(request, running ? 0 : DEFAULT_REPLICAS);
       props.onChanged();
     } catch (e) {
       setError(message(e));
