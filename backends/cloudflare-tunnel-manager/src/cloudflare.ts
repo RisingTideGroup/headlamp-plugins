@@ -23,6 +23,8 @@ export interface Tunnel {
   name: string
   /** healthy | degraded | down | inactive (Cloudflare's view of the connectors). */
   status?: string
+  /** local: its routes are in a file beside its cloudflared, not in Cloudflare. */
+  config_src?: string
 }
 
 export interface Named {
@@ -71,6 +73,7 @@ export function makeCloudflare(cfg: { token: string; accountId: string }, doFetc
     return out
   }
 
+  const tunnel = (t: Tunnel): Tunnel => ({ id: t.id, name: t.name, status: t.status, config_src: t.config_src })
   const acct = `/accounts/${encodeURIComponent(cfg.accountId)}`
 
   return {
@@ -80,11 +83,11 @@ export function makeCloudflare(cfg: { token: string; accountId: string }, doFetc
     },
     /** The account's live (not deleted) tunnels. */
     async listTunnels(): Promise<Tunnel[]> {
-      return (await all<Tunnel>(`${acct}/cfd_tunnel?is_deleted=false`)).map((t) => ({ id: t.id, name: t.name, status: t.status }))
+      return (await all<Tunnel>(`${acct}/cfd_tunnel?is_deleted=false`)).map(tunnel)
     },
     async getTunnel(id: string): Promise<Tunnel> {
       const t = await call<Tunnel>('GET', `${acct}/cfd_tunnel/${encodeURIComponent(id)}`)
-      return { id: t.id, name: t.name, status: t.status }
+      return tunnel(t)
     },
     /** The account's zones this token can see. */
     async listZones(): Promise<Named[]> {
@@ -110,7 +113,15 @@ export function makeCloudflare(cfg: { token: string; accountId: string }, doFetc
       return r?.config?.ingress ?? []
     },
     async putIngress(id: string, ingress: IngressRule[]): Promise<void> {
-      await call('PUT', `${acct}/cfd_tunnel/${encodeURIComponent(id)}/configurations`, { config: { ingress } })
+      // The tunnel's other settings (its default originRequest, private networks) are not ours: send them back.
+      const path = `${acct}/cfd_tunnel/${encodeURIComponent(id)}/configurations`
+      const now = await call<{ config?: Record<string, unknown> } | null>('GET', path)
+      await call('PUT', path, { config: { ...now?.config, ingress } })
+    },
+    /** When each connected cloudflared process started. */
+    async connectorStarts(id: string): Promise<number[]> {
+      const list = await call<{ run_at?: string; conns?: unknown[] }[] | null>('GET', `${acct}/cfd_tunnel/${encodeURIComponent(id)}/connections`)
+      return (list ?? []).filter((c) => (c.conns ?? []).length > 0).map((c) => Date.parse(c.run_at ?? '')).filter(Number.isFinite)
     },
     async recordsByName(zoneId: string, name: string): Promise<DnsRecord[]> {
       const list = await call<Omit<DnsRecord, 'zoneId'>[]>(
@@ -130,6 +141,13 @@ export function makeCloudflare(cfg: { token: string; accountId: string }, doFetc
       await call('POST', `/zones/${encodeURIComponent(zoneId)}/dns_records`, {
         type: 'CNAME',
         name,
+        content: target,
+        proxied: true,
+        comment: MANAGED_COMMENT,
+      })
+    },
+    async pointRecord(zoneId: string, id: string, target: string): Promise<void> {
+      await call('PATCH', `/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(id)}`, {
         content: target,
         proxied: true,
         comment: MANAGED_COMMENT,

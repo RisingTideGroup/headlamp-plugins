@@ -25,6 +25,11 @@ import {
   toRoute,
   tunnelState,
   updateRule,
+  Cluster,
+  importRule,
+  listOtherTunnels,
+  takeOver,
+  toRule,
 } from './api';
 
 const zones = ['example.org', 'example.net'];
@@ -156,16 +161,16 @@ describe('connector', () => {
       if (names.includes(name)) return { spec: { replicas: 2 }, status: { readyReplicas: 1 } };
       throw Object.assign(new Error('no'), { status });
     };
-    expect(await getConnector(at(['headlamp-cloudflared', 'cloudflared']))).toEqual({ name: 'headlamp-cloudflared', replicas: 2, ready: 1 });
+    expect(await getConnector(at(['headlamp-cloudflared', 'cloudflared']))).toEqual({ name: 'headlamp-cloudflared', ours: false, replicas: 2, ready: 1 });
     expect((await getConnector(at(['cloudflared']))).name).toBe('cloudflared');
     await expect(getConnector(at(['cloudflared'], 500))).rejects.toThrow();
   });
 
   it('derives the tunnel state', () => {
-    expect(tunnelState({ name: 'cloudflared', replicas: 0, ready: 0 })).toBe('Stopped');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 0 })).toBe('Starting');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 1 })).toBe('Degraded');
-    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 2 })).toBe('Running');
+    expect(tunnelState({ name: 'cloudflared', ours: true, replicas: 0, ready: 0 })).toBe('Stopped');
+    expect(tunnelState({ name: 'cloudflared', ours: true, replicas: 2, ready: 0 })).toBe('Starting');
+    expect(tunnelState({ name: 'cloudflared', ours: true, replicas: 2, ready: 1 })).toBe('Degraded');
+    expect(tunnelState({ name: 'cloudflared', ours: true, replicas: 2, ready: 2 })).toBe('Running');
   });
 });
 
@@ -272,7 +277,7 @@ describe("the stack's own isolation", () => {
 
   it('knows whether this page came through our tunnel', () => {
     const route = (hostname: string, state: 'Ready' | 'Conflict' = 'Ready', ns = 'headlamp') => ({ name: 'x', hostname, service: serviceUrl(ns, 'rtg-headlamp', 4466), state, message: '' });
-    const up = { name: 'cloudflared', replicas: 2, ready: 1 };
+    const up = { name: 'cloudflared', ours: true, replicas: 2, ready: 1 };
     expect(throughTunnel('hl.example.org', [route('hl.example.org')], up)).toBe(true);
     expect(throughTunnel('hl.example.org', [route('*.example.org')], up)).toBe(true);
     expect(throughTunnel('localhost', [], null)).toBe(true);
@@ -280,5 +285,71 @@ describe("the stack's own isolation", () => {
     expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Ready', 'apps')], up)).toBe(false);
     expect(throughTunnel('hl.example.org', [route('hl.example.org')], { ...up, ready: 0 })).toBe(false);
     expect(throughTunnel('old.example.org', [route('hl.example.org')], up)).toBe(false);
+  });
+});
+
+describe('taking over a tunnel', () => {
+  const svc = (namespace: string, name: string, port: number, clusterIP = '10.0.0.1') => ({ metadata: { namespace, name }, spec: { clusterIP, ports: [{ port }] } });
+  const cluster: Cluster = { services: [svc('edge', 'shop', 80), svc('b', 'portal', 443, '10.0.0.2'), svc('b', 'db', 5432, '10.0.0.3')], netpols: [] };
+  const as = (service: string, originRequest?: Record<string, unknown>, c = cluster, ns = 'edge') =>
+    toRule({ hostname: 'App.example.org', service, ...(originRequest ? { originRequest } : {}) }, c, ns, zones);
+
+  it('writes the address out in full and keeps the settings', () => {
+    expect(as('http://shop').rule?.service).toBe('http://shop.edge.svc.cluster.local:80');
+    expect(as('http://10.0.0.1').rule?.service).toBe('http://shop.edge.svc.cluster.local:80');
+    expect(as('tcp://db.b:5432').rule?.service).toBe('tcp://db.b.svc.cluster.local:5432');
+    expect(as('https://portal.b', { noTLSVerify: true }).rule?.originRequest).toEqual({ noTLSVerify: true });
+    // The certificate is for the short name.
+    expect(as('https://portal.b').rule?.originRequest).toEqual({ originServerName: 'portal.b' });
+  });
+
+  it('says why a rule cannot be one of ours', () => {
+    for (const [service, why] of [['http://10.9.9.9', 'not a Service'], ['http://localhost:80', 'not a Service'], ['http://shop:81', 'no port 81'], ['tcp://db.b', 'has no port']]) {
+      expect(as(service).problem).toContain(why);
+    }
+    expect(as('http://shop', undefined, cluster, '').problem).toContain('Choose where');
+    expect(as('https://portal.b', { caPool: '/x.pem' }).problem).toContain('/x.pem');
+    const shut = { metadata: { namespace: 'edge', name: 'd' }, spec: { podSelector: {}, policyTypes: ['Ingress'] } };
+    expect(as('http://shop', undefined, { ...cluster, netpols: [shut] }).problem).toContain('keep our tunnel out');
+    expect(as('http://shop', undefined, { ...cluster, netpols: [shut, isolationPolicy('edge')] }).rule).toBeTruthy();
+  });
+
+  it('does not save a rule whose settings the installed definition drops', async () => {
+    const { request, calls } = fake();
+    const rule = { hostname: 'a.example.org', service: 'http://shop.edge.svc.cluster.local:80', originRequest: { noTLSVerify: true } };
+    await expect(importRule(request, rule, zones, [])).rejects.toThrow('Update the bundle');
+    expect(calls.map(c => c.path.split('?')[1])).toEqual(['dryRun=All']);
+  });
+
+  it('never lists the cloudflared in use as another tunnel', async () => {
+    const d = (namespace: string, name: string, image = 'cloudflare/cloudflared:latest') => ({ metadata: { namespace, name }, spec: { replicas: 1, template: { spec: { containers: [{ image }] } } } });
+    const at = (items: unknown[]) => listOtherTunnels(async () => ({ items }));
+    const names = async (items: unknown[]) => (await at(items)).map(o => `${o.namespace}/${o.name}`);
+    expect(await names([d('cloudflare-tunnel', 'cloudflared'), d('edge', 'cf'), d('edge', 'web', 'nginx')])).toEqual(['edge/cf']);
+    expect(await names([d('cloudflare-tunnel', 'cloudflared'), d('cloudflare-tunnel', 'headlamp-cloudflared')])).toEqual(['cloudflare-tunnel/cloudflared']);
+  });
+
+  it('writes the routes before our cloudflared restarts, and changes nothing if they moved meanwhile', async () => {
+    const rules = [{ hostname: 'app.example.org', service: 'http://shop' }, { service: 'http_status:404' }];
+    const tunnel = { id: 'd1dbfdc1-52a5-454f-8f75-e5a415db2289', name: 'old', status: '', local: false, rules };
+    const run = async (now: unknown[], connector: string | null) => {
+      const writes: string[] = [];
+      const pass = { lastPass: { ok: true, tunnel: { id: tunnel.id }, differences: [], waiting: [] } };
+      const request: Request = async (path, init) => {
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET' && !path.includes('dryRun')) writes.push(`${method} ${path.split('?')[0].split('/').pop()}`);
+        if (path.includes('/api/routes')) return { ...tunnel, rules: now };
+        return path.includes('/proxy/api/') ? pass : { items: [] };
+      };
+      const plan = { accountId: ACCT, tunnel, zones, rows: [{ rule: rules[0], choice: 'import' as const, as: as('http://shop').rule }] };
+      const error = await takeOver(request, plan, connector, () => {}, async () => {}).then(() => '', e => e.message);
+      return { writes, error };
+    };
+    const settings = 'PATCH cloudflare-tunnel-settings';
+    expect(await run(rules, 'cloudflared')).toEqual({ error: '', writes: [settings, 'POST reconcile', 'POST tunnelroutes', 'POST reconcile', 'PATCH cloudflared'] });
+    expect((await run(rules, null)).writes).not.toContain('PATCH cloudflared');
+    const moved = await run([], 'cloudflared');
+    expect(moved.error).toContain('changed since');
+    expect(moved.writes).toEqual([]);
   });
 });
