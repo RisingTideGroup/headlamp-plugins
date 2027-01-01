@@ -16,15 +16,15 @@ async function serve(deps: ServerDeps): Promise<{ url: string; server: Server }>
 function deps(opts: { token?: string | null; settings?: Record<string, string> | null; failCf?: boolean } = {}) {
   const seen: { token: string; accountId: string }[] = []
   let kicks = 0
+  const fixes: unknown[] = []
   const d: ServerDeps = {
-    tokenSecretName: 'cloudflared-token',
     kube: {
       async readSettings() { return opts.settings === undefined ? { CLOUDFLARE_ACCOUNT_ID: ACCT, TUNNEL_NAME: 'dev' } : opts.settings },
       async readApiToken() { return opts.token === undefined ? 'SECRET-TOKEN' : opts.token },
-      async ownedTunnelId() { return 't-ours' },
     },
+    tokenSecretName: 'cloudflared-token',
     lastPass: () => null,
-    kick: async () => { kicks++ },
+    kick: async (fix) => { kicks++; if (fix) fixes.push(fix) },
     cloudflare: (c) => {
       seen.push(c)
       return {
@@ -35,7 +35,7 @@ function deps(opts: { token?: string | null; settings?: Record<string, string> |
       } as unknown as Cloudflare
     },
   }
-  return { d, seen, kicks: () => kicks }
+  return { d, seen, fixes, kicks: () => kicks }
 }
 
 test('status: never contains the token; reports what is missing', async () => {
@@ -47,11 +47,11 @@ test('status: never contains the token; reports what is missing', async () => {
     const s = JSON.parse(text)
     assert.equal(s.configured, false)
     assert.equal(s.tokenSet, false)
-    assert.deepEqual(s.missing, ['the Cloudflare API token', 'CLOUDFLARE_ACCOUNT_ID', 'TUNNEL_ID or TUNNEL_NAME'])
+    assert.deepEqual(s.missing, ['the Cloudflare API token', 'CLOUDFLARE_ACCOUNT_ID', 'a tunnel'])
   } finally { server.close() }
 })
 
-test('accounts, zones and tunnels come from Cloudflare with the saved token; tunnels show ownership and existing routes', async () => {
+test('accounts, zones and tunnels come from Cloudflare with the saved token; tunnels show their existing routes', async () => {
   const { d, seen } = deps()
   const { url, server } = await serve(d)
   try {
@@ -59,8 +59,8 @@ test('accounts, zones and tunnels come from Cloudflare with the saved token; tun
     assert.deepEqual(await (await fetch(`${url}/api/zones?account=${ACCT}`)).json(), [{ id: 'z1', name: 'example.org' }])
     const tunnels = await (await fetch(`${url}/api/tunnels?account=${ACCT}`)).json()
     assert.deepEqual(tunnels, [
-      { id: 't-ours', name: 'dev', status: 'healthy', owned: true, hostnames: [] },
-      { id: 't-easypanel', name: 'EasyPanel', status: 'healthy', owned: false, hostnames: ['a.example.org'] },
+      { id: 't-ours', name: 'dev', status: 'healthy', local: false, hostnames: [] },
+      { id: 't-easypanel', name: 'EasyPanel', status: 'healthy', local: false, hostnames: ['a.example.org'] },
     ])
     assert.ok(seen.every((c) => c.token === 'SECRET-TOKEN'))
   } finally { server.close() }
@@ -87,5 +87,19 @@ test('POST /api/reconcile runs a pass; GET does not', async () => {
     assert.equal((await fetch(`${url}/api/reconcile`)).status, 404)
     assert.equal((await fetch(`${url}/api/reconcile`, { method: 'POST' })).status, 200)
     assert.equal(kicks(), 1)
+  } finally { server.close() }
+})
+
+test('POST /api/fix names the tunnel of a difference', async () => {
+  const { d, fixes } = deps()
+  const { url, server } = await serve(d)
+  const id = 'd1dbfdc1-52a5-454f-8f75-e5a415db2289'
+  const post = async (q: Record<string, string>) => (await fetch(`${url}/api/fix?${new URLSearchParams(q)}`, { method: 'POST' })).status
+  try {
+    assert.equal(await post({ tunnel: id, useCluster: 'a.example.org ' }), 200)
+    assert.equal(await post({ pointHere: 'A.example.org' }), 200)
+    assert.equal(await post({ tunnel: 'x', useCluster: 'a ' }), 400)
+    assert.equal(await post({}), 400)
+    assert.deepEqual(fixes, [{ useCluster: { tunnel: id, key: 'a.example.org ' } }, { pointHere: 'a.example.org' }])
   } finally { server.close() }
 })

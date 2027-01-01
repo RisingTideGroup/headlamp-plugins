@@ -2,7 +2,7 @@
   "name": "cloudflare-tunnel",
   "version": "0.1.0",
   "private": true,
-  "description": "Headlamp plugin: the cluster's Cloudflare Tunnel (start, stop, scale cloudflared) and its TunnelRoutes (list, add, delete, state), for cloudflare-tunnel-manager.",
+  "description": "Headlamp plugin: the cluster's published hostnames (TunnelRoutes) and its Cloudflare Tunnels, for cloudflare-tunnel-manager.",
   "scripts": {
     "build": "node build.mjs",
     "test": "vitest run",

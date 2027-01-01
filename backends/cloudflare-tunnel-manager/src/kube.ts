@@ -1,8 +1,10 @@
 // The Kubernetes API calls the manager makes, in-cluster, with its own ServiceAccount:
 //   - list TunnelRoutes in its namespace, and write their status;
 //   - read its settings ConfigMap and the Cloudflare API token Secret (both by name);
-//   - read and write ONE Secret: the cloudflared tunnel token, annotated with the tunnel id
-//     (that annotation is how the manager knows a tunnel is already its own).
+//   - read and write ONE Secret: the cloudflared tunnel tokens, and, as annotations, what was last
+//     written to each tunnel. Key `token` is the first tunnel's (the bundle's cloudflared reads it)
+//     and never becomes another's: a cloudflared reads its token only when it starts, so that would
+//     take its hostnames away at some later restart. Every other tunnel's key is `token-<tunnel id>`.
 // RBAC (deploy/cloudflare-tunnel-manager.yaml in this repo) grants exactly that. The cluster CA is trusted
 // via NODE_EXTRA_CA_CERTS; the ServiceAccount token is re-read per request (rotated).
 
@@ -13,23 +15,25 @@ import { API_SECRET, API_SECRET_KEY, SETTINGS_CONFIGMAP } from './settings.ts'
 
 export const GROUP = 'tunnel.risingtidegroup.github.io'
 export const VERSION = 'v1alpha1'
-/** On the cloudflared token Secret: the tunnel whose token it holds (= the tunnel this cluster owns). */
+/** On the cloudflared token Secret: the tunnel whose token key `token` holds. */
 export const TUNNEL_ID_ANNOTATION = `${GROUP}/tunnel-id`
 
-/** Beside it: what we last wrote to that tunnel, the tunnels before it, and when its token was written. */
+/** Beside it: what we last wrote to that tunnel (to another: with `-<tunnel id>`), and tunnels no longer managed. */
 const BASE_ANNOTATION = `${GROUP}/last-written`
 const PREVIOUS_ANNOTATION = `${GROUP}/previous-tunnel-ids`
-const SINCE_ANNOTATION = `${GROUP}/token-written`
 
-export interface TunnelState {
+export interface SecretState {
   /** The Secret exists and something else made it: not to be written. */
   notOurs: boolean
-  tunnelId: string | null
-  /** null: written by a manager that kept no base. */
-  base: Base | null
+  /** The tunnel of key `token`. */
+  primary: string | null
+  /** What was last written to each tunnel, by id. None for the primary: a manager that kept no base. */
+  bases: Record<string, Base>
   previous: string[]
-  since: number
 }
+
+/** Where a tunnel's token is in the Secret. */
+export const tokenKey = (id: string, primary: string | null): string => (primary === null || primary === id ? 'token' : `token-${id}`)
 
 export interface KubeConfig {
   server: string
@@ -56,6 +60,7 @@ interface SecretObject {
  * route of a tunnel it takes for its own; it does not recognise this one, so it refuses it instead.
  */
 const KEPT = 'keep:'
+const baseKey = (id: string, primary: string | null) => (id === primary ? BASE_ANNOTATION : `${BASE_ANNOTATION}-${id}`)
 const bareId = (annotation: string | undefined): string | null => annotation?.replace(KEPT, '') ?? null
 
 /** A Secret of that name can be somebody else's: their own cloudflared's token. An empty one has nothing to lose. */
@@ -85,11 +90,41 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
   }
 
   const ns = encodeURIComponent(cfg.namespace)
+  const secretPath = (name: string) => `/api/v1/namespaces/${ns}/secrets/${encodeURIComponent(name)}`
+  async function getSecret(name: string): Promise<SecretObject | null> {
+    const r = await call<SecretObject>('GET', secretPath(name))
+    return r.status === 404 ? null : (r.body ?? {})
+  }
+
+  /** Change the token Secret, creating it if need be. Writes, and returns true, only if something changed. */
+  async function editSecret(name: string, edit: (s: { data: Record<string, string>; annotations: Record<string, string> }) => void): Promise<boolean> {
+    const cur = await getSecret(name)
+    if (cur && !madeHere(cur)) throw new Error(`Secret ${name} was not created by this manager; left untouched`)
+    const was = { data: cur?.data ?? {}, annotations: cur?.metadata?.annotations ?? {} }
+    const next = structuredClone(was)
+    edit(next)
+    if (JSON.stringify(next) === JSON.stringify(was)) return false
+    await call(cur ? 'PUT' : 'POST', cur ? secretPath(name) : `/api/v1/namespaces/${ns}/secrets`, {
+      apiVersion: 'v1',
+      kind: 'Secret',
+      type: 'Opaque',
+      metadata: {
+        name,
+        namespace: cfg.namespace,
+        labels: { ...cur?.metadata?.labels, 'app.kubernetes.io/managed-by': 'cloudflare-tunnel-manager' },
+        annotations: next.annotations,
+        ...(cur?.metadata?.resourceVersion ? { resourceVersion: cur.metadata.resourceVersion } : {}),
+      },
+      data: next.data,
+    })
+    return true
+  }
+
   const routesPath = `/apis/${GROUP}/${VERSION}/namespaces/${ns}/tunnelroutes`
 
   return {
     async listRoutes(): Promise<RouteSpec[]> {
-      const r = await call<{ items?: { metadata: { name: string }; spec?: { hostname?: string; service?: string; path?: string; originRequest?: Record<string, unknown> } }[] }>(
+      const r = await call<{ items?: { metadata: { name: string }; spec?: { hostname?: string; service?: string; path?: string; tunnel?: string; originRequest?: Record<string, unknown> } }[] }>(
         'GET',
         routesPath,
       )
@@ -98,17 +133,26 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
         hostname: String(i.spec?.hostname ?? '').toLowerCase(),
         service: String(i.spec?.service ?? ''),
         ...(i.spec?.path ? { path: String(i.spec.path) } : {}),
+        ...(i.spec?.tunnel ? { tunnel: String(i.spec.tunnel).toLowerCase() } : {}),
         ...(i.spec?.originRequest ? { originRequest: i.spec.originRequest } : {}),
       }))
     },
 
     async setStatus(name: string, status: RouteStatus): Promise<void> {
-      await call(
-        'PATCH',
-        `${routesPath}/${encodeURIComponent(name)}/status`,
-        { status: { ...status, lastReconciled: new Date().toISOString() } },
-        'application/merge-patch+json',
-      )
+      const write = (s: RouteStatus) =>
+        call(
+          'PATCH',
+          `${routesPath}/${encodeURIComponent(name)}/status`,
+          { status: { ...s, lastReconciled: new Date().toISOString() } },
+          'application/merge-patch+json',
+        )
+      try {
+        await write(status)
+      } catch (e) {
+        // A TunnelRoute definition from before Waiting existed.
+        if (status.state !== 'Waiting' || !(e as Error).message.includes('(422)')) throw e
+        await write({ ...status, state: 'Conflict' })
+      }
     },
 
     /** The settings ConfigMap's data, or null if it does not exist. */
@@ -125,73 +169,49 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
       return token || null
     },
 
-    /** The tunnel id the cloudflared token Secret was written for, or null. */
-    async ownedTunnelId(name: string): Promise<string | null> {
-      const r = await call<{ metadata?: { annotations?: Record<string, string> } }>(
-        'GET',
-        `/api/v1/namespaces/${ns}/secrets/${encodeURIComponent(name)}`,
-      )
-      return r.status === 404 ? null : bareId(r.body?.metadata?.annotations?.[TUNNEL_ID_ANNOTATION])
-    },
-
-    async tunnelState(name: string): Promise<TunnelState> {
-      const r = await call<SecretObject>('GET', `/api/v1/namespaces/${ns}/secrets/${encodeURIComponent(name)}`)
-      const a = (r.status === 404 ? undefined : r.body?.metadata?.annotations) ?? {}
-      return {
-        notOurs: r.status !== 404 && !madeHere(r.body),
-        tunnelId: bareId(a[TUNNEL_ID_ANNOTATION]),
-        base: a[BASE_ANNOTATION] ? (JSON.parse(a[BASE_ANNOTATION]) as Base) : null,
-        previous: (a[PREVIOUS_ANNOTATION] ?? '').split(',').filter(Boolean),
-        since: Date.parse(a[SINCE_ANNOTATION] ?? '') || 0,
+    async secretState(name: string): Promise<SecretState> {
+      const r = await getSecret(name)
+      const a = r?.metadata?.annotations ?? {}
+      const primary = bareId(a[TUNNEL_ID_ANNOTATION])
+      const bases: Record<string, Base> = {}
+      for (const [k, v] of Object.entries(a)) {
+        const id = k === BASE_ANNOTATION ? primary : k.startsWith(`${BASE_ANNOTATION}-`) ? k.slice(BASE_ANNOTATION.length + 1) : null
+        if (id) bases[id] = JSON.parse(v) as Base
       }
+      return { notOurs: r !== null && !madeHere(r), primary, bases, previous: (a[PREVIOUS_ANNOTATION] ?? '').split(',').filter(Boolean) }
     },
 
-    /** Record what was written to the tunnel. Only if it changed. */
-    async saveBase(name: string, base: Base): Promise<void> {
-      const path = `/api/v1/namespaces/${ns}/secrets/${encodeURIComponent(name)}`
-      const cur = (await call<{ metadata: { annotations?: Record<string, string> } }>('GET', path)).body!
+    /** Record what was written to a tunnel. Only if it changed. */
+    saveBase(name: string, tunnelId: string, base: Base): Promise<boolean> {
       const text = JSON.stringify(Object.fromEntries(Object.entries(base).sort(([a], [b]) => (a < b ? -1 : 1))))
-      if (cur.metadata.annotations?.[BASE_ANNOTATION] === text) return
-      await call('PUT', path, { ...cur, metadata: { ...cur.metadata, annotations: { ...cur.metadata.annotations, [BASE_ANNOTATION]: text } } })
+      return editSecret(name, (s) => void (s.annotations[baseKey(tunnelId, bareId(s.annotations[TUNNEL_ID_ANNOTATION]))] = text))
     },
 
-    /** Write the tunnel token (and its tunnel id) into the cloudflared Secret if either differs. True if it changed. */
-    async ensureTokenSecret(name: string, token: string, tunnelId: string, keep = false): Promise<boolean> {
-      const path = `/api/v1/namespaces/${ns}/secrets/${encodeURIComponent(name)}`
-      const cur = await call<SecretObject>('GET', path)
-      if (cur.status !== 404 && !madeHere(cur.body)) throw new Error(`Secret ${name} was not created by this manager; left untouched`)
-      const encoded = Buffer.from(token, 'utf8').toString('base64')
-      if (cur.status !== 404 && cur.body?.data?.token === encoded && bareId(cur.body?.metadata?.annotations?.[TUNNEL_ID_ANNOTATION]) === tunnelId) {
-        return false
-      }
-      const was = cur.status === 404 ? {} : (cur.body?.metadata?.annotations ?? {})
-      const before = bareId(was[TUNNEL_ID_ANNOTATION])
-      const switched = before !== null && before !== tunnelId
-      // Another tunnel: what was written to the last one says nothing about this one.
-      const { [BASE_ANNOTATION]: base, ...rest } = was
-      const previous = [...(was[PREVIOUS_ANNOTATION] ?? '').split(','), ...(switched ? [before] : [])].filter((id) => id && id !== tunnelId)
-      const secret = {
-        apiVersion: 'v1',
-        kind: 'Secret',
-        type: 'Opaque',
-        metadata: {
-          name,
-          namespace: cfg.namespace,
-          labels: { 'app.kubernetes.io/managed-by': 'cloudflare-tunnel-manager' },
-          annotations: {
-            ...rest,
-            ...(base && !switched ? { [BASE_ANNOTATION]: base } : {}),
-            [TUNNEL_ID_ANNOTATION]: before === tunnelId ? was[TUNNEL_ID_ANNOTATION]! : `${keep ? KEPT : ''}${tunnelId}`,
-            [PREVIOUS_ANNOTATION]: [...new Set(previous)].join(','),
-            [SINCE_ANNOTATION]: new Date().toISOString(),
-          },
-          ...(cur.status !== 404 && cur.body?.metadata?.resourceVersion ? { resourceVersion: cur.body.metadata.resourceVersion } : {}),
-        },
-        data: { token: encoded },
-      }
-      if (cur.status === 404) await call('POST', `/api/v1/namespaces/${ns}/secrets`, secret)
-      else await call('PUT', path, secret)
-      return true
+    /** Store a tunnel's token. True if it changed. `keep`: the tunnel has routes of its own (see KEPT). */
+    saveToken(name: string, tunnelId: string, token: string, keep = false): Promise<boolean> {
+      return editSecret(name, ({ data, annotations: a }) => {
+        const primary = bareId(a[TUNNEL_ID_ANNOTATION])
+        data[tokenKey(tunnelId, primary)] = Buffer.from(token, 'utf8').toString('base64')
+        if (primary !== null) return
+        a[TUNNEL_ID_ANNOTATION] = `${keep ? KEPT : ''}${tunnelId}`
+        const base = a[baseKey(tunnelId, null)]
+        if (base !== undefined) a[BASE_ANNOTATION] = base
+        delete a[baseKey(tunnelId, null)]
+      })
+    },
+
+    /** Drop what is kept for tunnels that are no longer managed. The primary's token stays: a cloudflared may run with it. */
+    forgetOthers(name: string, managed: string[]): Promise<boolean> {
+      return editSecret(name, ({ data, annotations: a }) => {
+        const gone = new Set<string>()
+        for (const [o, prefix] of [[data, 'token-'], [a, `${BASE_ANNOTATION}-`]] as const) {
+          for (const k of Object.keys(o)) {
+            const id = k.slice(prefix.length)
+            if (k.startsWith(prefix) && !managed.includes(id)) (gone.add(id), delete o[k])
+          }
+        }
+        if (gone.size) a[PREVIOUS_ANNOTATION] = [...new Set([...(a[PREVIOUS_ANNOTATION] ?? '').split(',').filter(Boolean), ...gone])].join(',')
+      })
     },
   }
 }

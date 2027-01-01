@@ -5,7 +5,7 @@ One bundle, built only from public images:
 | Workload | Namespace | Image |
 |---|---|---|
 | Headlamp, with every plugin in this repo (Cloudflare Tunnel, DigitalOcean, …) | `headlamp` | `ghcr.io/risingtidegroup/headlamp:rtg-main` (this repo) |
-| `cloudflare-tunnel-manager`: creates or adopts the cluster's ONE tunnel, writes its token, keeps routes and DNS in step with `TunnelRoute` objects | `cloudflare-tunnel` | `ghcr.io/risingtidegroup/cloudflare-tunnel-manager:main` (this repo, `backends/`) |
+| `cloudflare-tunnel-manager`: finds or creates the cluster's tunnels, keeps their tokens, and keeps routes and DNS in step with `TunnelRoute` objects | `cloudflare-tunnel` | `ghcr.io/risingtidegroup/cloudflare-tunnel-manager:main` (this repo, `backends/`) |
 | `cloudflared`: the tunnel connector; it carries the traffic | `cloudflare-tunnel` | `cloudflare/cloudflared:latest` (pulled on every pod start) |
 | Keel: rolls a Deployment that opted in when its image tag is pushed again | `keel` | `ghcr.io/risingtidegroup/keel-image` by version ([its repo](https://github.com/RisingTideGroup/keel-image)) |
 
@@ -29,22 +29,20 @@ Security level and needs no particular network plugin.
       Cloudflare Tunnel: Edit; Zone → Zone: Read, DNS: Edit). It is stored in Secret
       `cloudflare-api` and never shown again;
    2. pick the **account**;
-   3. pick a **tunnel**, or **+ Create a new tunnel** with a name unique in the account;
-   4. **Save**.
+   3. **Save account**, then **Compare and import** to manage a tunnel you have, or **New tunnel**
+      with a name unique in the account.
 
-   A tunnel that already routes hostnames this cluster did not create (EasyPanel's, another
-   cluster's) is refused unless you tick **Replace its existing routes**: taking it over
-   replaces ALL of its routes and makes this cluster's `cloudflared` one of its connectors.
-   Use a new tunnel for anything that is already serving traffic.
-4. **Add Tunnel Rule**: subdomain, domain (the zones the token can see), the cluster Service and
-   its port. The manager writes the tunnel route and the DNS record, and each rule shows its state:
-   Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
+   A tunnel you have keeps its `cloudflared`, its routes and its DNS records; the routes you tick are
+   created here as `TunnelRoute`s. Hostnames can be moved between tunnels at any time.
+4. **Add hostname**: subdomain, domain (the zones the token can see), tunnel, the cluster Service and
+   its port. The manager writes the tunnel route and the DNS record, and each hostname shows its state:
+   Ready, Waiting, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
    Route Headlamp itself first (`headlamp / headlamp`, port `4466`). To put a
    login in front of it, add a Cloudflare Access application for that hostname.
    A rule can publish a Service in any namespace (except the Kubernetes API server's), so give rule
    access only to people who may publish anything in the cluster. If a namespace has network policies
    of its own, they must let `cloudflared` in.
-5. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` (2 / 0).
+5. **Start** / **Stop** under **Tunnels** scales `cloudflared` (2 / 0).
 
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
 `CreateContainerConfigError` and start by themselves once it exists.
@@ -75,9 +73,8 @@ data field), so re-applying it never resets what was saved.
 |---|---|---|
 | API token (**required**) | Secret `cloudflare-api`, `CLOUDFLARE_API_TOKEN` | none |
 | Account (**required**) | ConfigMap `cloudflare-tunnel-settings`, `CLOUDFLARE_ACCOUNT_ID` | none |
-| Tunnel (**required**): an existing one by id, or a name to find/create | same, `TUNNEL_ID` or `TUNNEL_NAME` | none |
+| Tunnels (**required**): existing ones by id, or names to find/create | same, `TUNNELS` ([format](../backends/cloudflare-tunnel-manager)), or `TUNNEL_ID` / `TUNNEL_NAME` for one | none |
 | Zones a rule may use | same, `TUNNEL_ZONES` (comma-separated) | every zone the token can see |
-| Take over a tunnel that already has routes | same, `TUNNEL_ADOPT=replace` | off |
 | Reconcile interval | Deployment env `RECONCILE_SECONDS` | `30` |
 | Connector replicas | Deployment `cloudflared`, or Start / Stop | `2` |
 
@@ -91,7 +88,8 @@ Every action is a Kubernetes API call with the signed-in person's own credential
 the Role in `cloudflare-tunnel` (TunnelRoutes; the manager's service proxy; the settings
 ConfigMap and token Secret by name, patch only; `cloudflared`'s scale) and the ClusterRole
 (listing Services, for the Service picker). Neither can create Secrets or
-ConfigMaps anywhere.
+ConfigMaps anywhere. Starting a second `cloudflared`, seeing those in other namespaces, and network
+isolation need `cluster-admin`.
 
 ```bash
 kubectl -n cloudflare-tunnel create rolebinding cloudflare-tunnel-operator-<who> --role cloudflare-tunnel-operator --user <who>

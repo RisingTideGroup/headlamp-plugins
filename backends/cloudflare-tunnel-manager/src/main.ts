@@ -12,7 +12,7 @@
 import { createServer } from 'node:http'
 import { makeCloudflare } from './cloudflare.ts'
 import { inClusterConfig, makeKube, type KubeConfig } from './kube.ts'
-import { reconcile, type Fix } from './reconcile.ts'
+import { newMemory, reconcile, type Fix } from './reconcile.ts'
 import { makeHandler, type LastPass } from './server.ts'
 import { parseSettings } from './settings.ts'
 
@@ -32,7 +32,7 @@ const everyMs = Math.max(10, Number(process.env.RECONCILE_SECONDS) || 30) * 1000
 let last: LastPass | null = null
 let lastProblem = ''
 
-const NONE = { differences: [], waiting: [], elsewhere: [] }
+const memory = newMemory()
 
 async function onePass(fix: Fix = {}): Promise<void> {
   const at = new Date().toISOString()
@@ -44,21 +44,25 @@ async function onePass(fix: Fix = {}): Promise<void> {
       const why = `not configured: missing ${missing.join(', ')}`
       if (why !== lastProblem) log(why)
       lastProblem = why
-      last = { at, ok: false, error: why, tunnel: null, zones: [], routes: 0, ...NONE }
+      last = { at, ok: false, error: why, tunnel: null, tunnels: [], zones: [], routes: 0 }
       return
     }
     const cf = makeCloudflare({ token, accountId: parsed.settings.accountId })
-    const r = await reconcile({ ...parsed.settings, tokenSecretName }, cf, kube, log, fix)
+    const r = await reconcile({ ...parsed.settings, tokenSecretName }, cf, kube, log, fix, memory)
     for (const [name, s] of Object.entries(r.statuses)) if (s.state !== 'Ready') log(`route ${name}: ${s.state} — ${s.message}`)
     lastProblem = ''
-    last = { at, ok: true, error: '', tunnel: r.tunnel, zones: r.zones, routes: Object.keys(r.statuses).length, differences: r.differences, waiting: r.waiting, elsewhere: r.elsewhere }
+    const first = r.tunnels[0]!
+    last = {
+      at, ok: !first.error, error: first.error, tunnel: first.id ? { id: first.id, name: first.name, status: first.status } : null,
+      tunnels: r.tunnels, zones: r.zones, routes: Object.keys(r.statuses).length,
+    }
     // A hostname is between two tunnels: look again soon rather than in half a minute.
-    if (r.waiting.length) setTimeout(() => void pass(), 5_000)
+    if (r.again) setTimeout(() => void pass(), 5_000)
   } catch (e) {
     const why = (e as Error).message
     if (why !== lastProblem) log(`reconcile failed: ${why}`)
     lastProblem = why
-    last = { at, ok: false, error: why, tunnel: last?.tunnel ?? null, zones: last?.zones ?? [], routes: last?.routes ?? 0, ...NONE }
+    last = { at, ok: false, error: why, tunnel: last?.tunnel ?? null, tunnels: last?.tunnels ?? [], zones: last?.zones ?? [], routes: last?.routes ?? 0 }
   }
 }
 

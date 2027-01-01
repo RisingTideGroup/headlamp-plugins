@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Keeps the cluster's ONE Cloudflare Tunnel in step with its TunnelRoute objects: tunnel routes, DNS records, and the cloudflared token Secret.",
+  "description": "Keeps the cluster's Cloudflare Tunnels in step with its TunnelRoute objects: tunnel routes, DNS records, and the cloudflared token Secret.",
   "scripts": {
     "start": "node src/main.ts",
     "typecheck": "tsc --noEmit",
