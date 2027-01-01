@@ -144,8 +144,8 @@ try {
     }
     function Start-Sleep {
         if (-not $script:Controllers) { return }
-        foreach ($w in $Workloads) {
-            $ns, $name = $w -split '/'; $d = Get-Object deployment $name $ns; $n = [int]$d.spec.replicas
+        foreach ($w in $Workloads + 'ops/keel') {
+            $ns, $name = $w -split '/'; $d = Get-Object deployment $name $ns; if (-not $d) { continue }; $n = [int]$d.spec.replicas
             Set-Status deployment $ns $name @{ observedGeneration = $d.metadata.generation; replicas = $n; updatedReplicas = $n; readyReplicas = $n; availableReplicas = $n }
         }
         $ready = (Get-Object secret cloudflare-api $TunnelNs).data.CLOUDFLARE_API_TOKEN -and (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data.TUNNEL_NAME
@@ -219,6 +219,13 @@ try {
     $null = Invoke-Kube 'create', 'deployment', 'other-app', '--image=x', '-n', 'keel'
     Refused 'other apps in our namespaces' 'y' 'Deployment other-app'
     $null = Invoke-Kube 'delete', 'deployment/other-app', '-n', 'keel'
+    $null = Invoke-Kube 'create', 'namespace', $TunnelNs
+    $null = Invoke-Kube 'create', 'deployment', 'cf', '--image=cloudflare/cloudflared:2026.1.0', '-n', $TunnelNs
+    Refused 'a tunnel in our namespace' 'y' 'only from another namespace'
+    $null = Invoke-Kube 'delete', 'deployment/cf', '-n', $TunnelNs
+    $null = Invoke-Kube 'create', 'deployment', 'both', '--image=keelhq/keel:0.19.1', '--image=x', '-n', 'default'
+    Refused 'a Keel that shares its pod' 'y' 'Deployment default/both runs Keel'
+    $null = Invoke-Kube 'delete', 'deployment/both', '-n', 'default'
 
     # --- installs ---
     # First what a run of the former .exe left when it stopped: the bundle, applied server-side, and
@@ -265,15 +272,152 @@ try {
     $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
     Same 'settings kept' "$($set.TUNNEL_NAME) $($set.CLOUDFLARE_ACCOUNT_ID)" 'test acct'
 
-    # Somebody else's Keel is not touched.
-    $null = Invoke-Kube 'label', 'deployment/keel', '-n', 'keel', 'app.kubernetes.io/part-of-'
-    Throws 'another Keel' { Run 'y' } 'not from this bundle'
+    # --- a cluster with a Keel and a tunnel of its own ---
+    function Objects($Yaml) { $null = Invoke-Kube 'apply', '-f', '-' -InputText $Yaml }
+    function Secret64($Text) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text)) }
+    function Get-Login { $d = (Get-Object secret keel-auth keel).data; "$(ConvertFrom-Base64 $d.BASIC_AUTH_USER):$(ConvertFrom-Base64 $d.BASIC_AUTH_PASSWORD)" }
+    function Get-Workload($Kind, $Ns, $Name, $Image, $Annotations = '{}') {
+        "apiVersion: apps/v1`nkind: $Kind`nmetadata: { name: $Name, namespace: $Ns, annotations: $Annotations }`nspec:`n  selector: { matchLabels: { app: $Name } }`n" +
+        "  template: { metadata: { labels: { app: $Name } }, spec: { imagePullSecrets: [{ name: pull }, { name: other }], containers: [{ name: c, image: '$Image' }] } }`n---`n"
+    }
+    $follow = "{ keel.sh/policy: force, keel.sh/matchTag: 'true' }"
+    foreach ($ns in 'ops', 'apps', 'edge') { $null = Invoke-Kube 'create', 'namespace', $ns }
+    Objects ((Get-Workload Deployment apps web 'ghcr.io/acme/web:main' $follow) + (Get-Workload Deployment apps api 'ghcr.io/acme/api:main' $follow) +
+        (Get-Workload Deployment apps idle 'x' '{ keel.sh/policy: never }') + (Get-Workload StatefulSet apps db 'ghcr.io/acme/db:1' $follow) +
+        (Get-Workload Deployment edge cf 'cloudflare/cloudflared:2026.1.0'))
+    $apps = { foreach ($n in 'web', 'api', 'idle') { (Get-Object deployment $n apps).metadata.resourceVersion } ; (Get-Object deployment cf edge).metadata.resourceVersion }
+    $appsBefore = & $apps
+    # What the old Keel may do: not app api, and not pull secret "other". In another namespace first.
+    $rights = @"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: old-keel, namespace: apps }
+rules:
+  - { apiGroups: [apps], resources: [deployments, statefulsets], resourceNames: [web, idle, db], verbs: [get, update] }
+  - { apiGroups: [''], resources: [secrets], resourceNames: [pull], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: old-keel, namespace: apps }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: old-keel }
+subjects: [{ kind: ServiceAccount, name: keel, namespace: ops }]
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: login, namespace: ops }
+data: { user: $(Secret64 hook), password: $(Secret64 old-password) }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keel-hooks, namespace: ops }
+spec: { selector: { app: keel }, ports: [{ port: 80, targetPort: 9300 }] }
+---
+"@
+    $oldKeelYaml = @"
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keel, namespace: ops }
+spec:
+  selector: { matchLabels: { app: keel } }
+  template:
+    metadata: { labels: { app: keel } }
+    spec:
+      serviceAccountName: keel
+      containers:
+        - name: keel
+          image: ghcr.io/keel-hq/keel:0.22.4@sha256:$('0' * 64)
+          env:
+            - { name: POLL, value: 'true' }
+            - { name: HELM3_PROVIDER, value: 'false' }
+            - { name: SLACK_BOT_TOKEN, value: xoxb-secret }
+            - { name: BASIC_AUTH_USER, valueFrom: { secretKeyRef: { name: login, key: user } } }
+            - { name: BASIC_AUTH_PASSWORD, valueFrom: { secretKeyRef: { name: login, key: password } } }
+"@
+    Objects "$rights`n$oldKeelYaml"
+    Set-Status deployment ops keel @{ replicas = 1 }
+    $null = Invoke-Kube 'delete', 'namespace/keel', '--wait=false' # no controllers, so it goes only by finalizing it
+    $gone = Get-Object namespace keel; $gone.spec.finalizers = @()
+    foreach ($o in 'deployment/keel', 'service/keel', 'secret/keel-auth') { $null = Invoke-Kube 'delete', $o, '-n', 'keel' }
+    $null = Invoke-Kube 'replace', '--raw', '/api/v1/namespaces/keel/finalize', '-f', '-' -InputText ($gone | ConvertTo-Json -Depth 10 -Compress)
+
+    Push-Location $dir
+    Throws 'replacing the old Keel declined' { Run 'y n' } 'Stopped'
+    Same '  it still runs' (Get-Object deployment keel ops).spec.replicas 1
+    $plan = $script:Said -join "`n"
+    foreach ($want in 'REPLACES the Keel that runs here: ops/keel (ghcr.io/keel-hq/keel:0.22.4', 'which ours will update: apps/web, apps/db', 'neither will ours: apps/api',
+        'user and password of ops/keel are kept', 'Service ops/keel-hooks (port 80, ClusterIP)', 'does not take over: SLACK_BOT_TOKEN.', 'Tunnel already here: edge/cf') { Assert "  it says: $want" $plan.Contains($want) }
+    foreach ($s in 'old-password', 'xoxb-secret') { Assert "  $s not printed" (-not $plan.Contains($s)) }
+
+    # Ours does not come up: the old one is stopped but still there, and the next run finishes.
+    $script:Controllers = $false; Set-Status deployment ops keel @{ replicas = 0 }; $WaitSeconds = 0
+    Throws 'our Keel does not start' { Run 'y y' } 'Not running after'
+    Same '  the old one is stopped, not deleted' (Get-Object deployment keel ops).spec.replicas 0
+    $script:Controllers = $true; $WaitSeconds = $keep
+    Set-Status deployment ops keel @{ replicas = 1 }
+    Run 'y y'
+    Assert 'the old Keel is gone, ours runs' (-not (Get-Object deployment keel ops) -and (Test-Ours (Get-Object deployment keel keel)))
+    Same 'its webhook login is kept' (Get-Login) 'hook:old-password'
+    Same 'apps and the other tunnel untouched' "$(& $apps)" "$appsBefore"
+    $may = { foreach ($t in @('update', 'apps', 'deployments', 'web'), @('update', 'apps', 'deployments', 'api'), @('update', 'apps', 'statefulsets', 'db'), @('get', '', 'secrets', 'pull'), @('get', '', 'secrets', 'other')) {
+            Test-Access keel/keel $t[0] $t[1] $t[2] apps $t[3] } }
+    Same 'ours may do what the old one could, and no more' (& $may) 'True False True True False'
+    $role = Get-Object role keel-auto-update apps
+    Same "the Role is the Keel page's" "$($role.metadata.labels.'app.kubernetes.io/managed-by') $($role.rules.resourceNames -join ' ')" 'headlamp-keel pull web'
+    $from = (Get-Object networkpolicy ingress-from-other-tunnels keel).spec.ingress[0].from[0]
+    Same 'the other tunnel may reach ours' "$($from.namespaceSelector.matchLabels.'kubernetes.io/metadata.name') $($from.podSelector.matchLabels.app)" 'edge cf'
+    $file = @(Get-ChildItem $dir -Filter 'old-keel-test-*.json' | Sort-Object LastWriteTime)[0].FullName
+    $null = Invoke-Kube 'apply', '--dry-run=server', '-f', $file
+    Assert 'the saved file can be applied' $true
+
+    # The old one in our namespace, under our names, with rights to everything and its login applied as
+    # part of a file; its settings come from a whole Secret.
+    foreach ($o in 'deployment/keel', 'service/keel', 'secret/keel-auth') { $null = Invoke-Kube 'delete', $o, '-n', 'keel' }
+    $null = Invoke-Kube 'delete', 'role,rolebinding', '--all', '-n', 'apps'
+    Objects (@"
+apiVersion: v1
+kind: Secret
+metadata: { name: keel-auth, namespace: keel }
+data: { BASIC_AUTH_USER: $(Secret64 hook2), BASIC_AUTH_PASSWORD: $(Secret64 second) }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keel, namespace: keel }
+spec: { selector: { app: keel }, ports: [{ port: 9300 }] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: old-keel }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+subjects: [{ kind: ServiceAccount, name: keel, namespace: keel }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keel, namespace: keel, annotations: { meta.helm.sh/release-name: autoupdate } }
+spec:
+  selector: { matchLabels: { app: keel } }
+  template:
+    metadata: { labels: { app: keel } }
+    spec: { serviceAccountName: keel, containers: [{ name: keel, image: 'keelhq/keel:latest', envFrom: [{ secretRef: { name: keel-auth } }] }] }
+"@)
+    Run 'y y'
+    $plan = $script:Said -join "`n"
+    Assert 'a Keel under our names is replaced' ($plan.Contains('REPLACES the Keel that runs here: keel/keel (keelhq/keel:latest)') -and (Test-Ours (Get-Object deployment keel keel)))
+    Assert '  Helm is mentioned' $plan.Contains('Helm release autoupdate')
+    Same '  our Service finds our Keel' ((Get-Object service keel keel).spec.selector | ConvertTo-Json -Compress) '{"app.kubernetes.io/name":"keel"}'
+    Same '  login kept' (Get-Login) 'hook2:second'
+    Assert '  rights to everything are gone' (-not (Get-Object clusterrolebinding old-keel) -and -not (Test-Access keel/keel delete apps deployments default web))
+    Same '  but those for its apps are there' (& $may) 'True True True True True'
+    Run 'y y'
+    Assert 'the next run finds nothing to replace' (-not ($script:Said -join ' ').Contains('REPLACES'))
+    Same '  login kept' (Get-Login) 'hook2:second'
+    Same '  apps untouched' "$(& $apps)" "$appsBefore"
     Microsoft.PowerShell.Utility\Write-Host "PASS on PowerShell $($PSVersionTable.PSVersion)"
 } catch {
     Microsoft.PowerShell.Utility\Write-Host "$_`n$($_.ScriptStackTrace)"
     foreach ($n in 'etcd', 'kube-apiserver') { if (Test-Path "$dir/$n.log") { Get-Content "$dir/$n.log" -Tail 5 } }
     exit 1
 } finally {
+    Set-Location $PSScriptRoot
     $processes | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $_.WaitForExit() }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }

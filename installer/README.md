@@ -25,7 +25,7 @@ Mac or Linux, use PowerShell 7: `pwsh -File headlamp-install.ps1`.
    If the firewall is off, it offers to turn it on with those two addresses; a no leaves it off
    (Headlamp's **DO Firewall** page can turn it on later). Skipped without a token.
 3. Checks before changing the cluster: admin rights, Cilium, a ready node, nobody else's apps in
-   the namespaces `headlamp`, `cloudflare-tunnel` and `keel`, the hostname's Cloudflare zone, and that no other
+   the namespaces `headlamp`, `cloudflare-tunnel` and `keel` (an older Keel is replaced, see below), the hostname's Cloudflare zone, and that no other
    cluster has the tunnel's name.
 4. Installs, and generates Keel's webhook password.
 5. Publishes the hostname: the tunnel manager creates the tunnel and the DNS record.
@@ -41,9 +41,54 @@ settings and Keel's password, a stopped tunnel stays stopped, and nothing restar
 bundle changed. A new build of the Headlamp image needs
 `kubectl -n headlamp rollout restart deploy/headlamp`.
 
-On a cluster that already runs other things, it touches only those three namespaces and the
-bundle's own cluster-wide objects. A Headlamp, `cloudflared` or Keel elsewhere stays, and runs
-next to these.
+## On a cluster that already runs other things
+
+It touches only those three namespaces, the bundle's own cluster-wide objects, and an older Keel.
+Other apps stay as they are. A Headlamp elsewhere stays, and runs next to ours.
+
+**An older Keel, in any namespace, is replaced by ours.** Before the last question, the script shows
+which Keel it found, which apps it updates, and what does not carry over. `-Yes` replaces it without
+asking. On a yes it:
+
+1. saves the old Deployment, and the Service and cluster-wide rights it will delete, to `old-keel-<context>-<time>.json` in the
+   current folder (it can contain passwords);
+2. stops the old Keel first, because two Keels restart an app twice per release;
+3. gives ours the access the old one had to each app that follows Keel, and to its pull secrets, by
+   name (the same Role that Headlamp's **Auto-updates (Keel)** page keeps). Apps' own `keel.sh/*`
+   settings are not changed, and no app restarts;
+4. keeps the old webhook user and password, and lets a tunnel in another namespace reach ours;
+5. installs ours, and deletes an old one in another namespace once ours runs. One in namespace `keel`
+   has to go before ours is installed.
+
+Ours always wants the user and password for webhooks, and answers at
+`http://keel.keel.svc.cluster.local:9300`; the script says so if that was another address. Our build has
+no Helm provider, chat bots, outside notifiers, Pub/Sub or AWS/Google registry logins. It cannot replace
+a Keel that shares its Deployment with another container, and stops before changing the cluster.
+
+To bring back a Keel that ran in another namespace: pause ours on the Keel page, then
+`kubectl apply -f old-keel-....json`. For one that ran in namespace `keel`, first delete ours and the limits
+the bundle put on the namespace:
+
+```
+kubectl -n keel delete deployment/keel service/keel
+kubectl -n keel delete networkpolicy default-deny allow-dns
+kubectl label namespace keel pod-security.kubernetes.io/enforce- pod-security.kubernetes.io/enforce-version-
+```
+
+**A Cloudflare Tunnel in another namespace keeps running next to ours.** To move a hostname to ours:
+
+1. In Headlamp > **Cloudflare Tunnel**, add a rule for it (the app's namespace must be labelled
+   `tunnel.risingtidegroup.github.io/exposable=true`). It shows Conflict: its DNS still points to the old tunnel.
+2. In Cloudflare's DNS, edit that record's target to `<id of our tunnel>.cfargotunnel.com` (the page shows
+   the id). Edit, do not delete: a missing name can be remembered for 30 minutes. The rule turns Ready within
+   about 30 seconds; until then the hostname answers 404.
+3. When all are moved, scale the old `cloudflared` to 0.
+
+Do not switch **Config** to the old tunnel instead: the hostnames already on our tunnel, Headlamp's
+own included, would show Conflict and stop working.
+
+A `cloudflared` in namespace `cloudflare-tunnel` itself stops the script: our names and network
+policies are there.
 
 ## Tokens
 
