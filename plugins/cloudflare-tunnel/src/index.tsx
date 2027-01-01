@@ -32,6 +32,7 @@ import {
   getConnector,
   getStatus,
   hostnameOf,
+  Isolation,
   listAccounts,
   listIsolation,
   listRoutes,
@@ -52,7 +53,10 @@ import {
   ServiceRef,
   serviceUrl,
   setIsolation,
+  setStackIsolation,
   splitHostname,
+  StackIsolation,
+  throughTunnel,
   TunnelRoute,
   tunnelState,
   updateRule,
@@ -92,11 +96,12 @@ function TunnelCard(props: {
   const running = !!connector && connector.replicas > 0;
 
   async function toggle() {
+    if (!connector) return;
     if (running && !window.confirm('Stop the tunnel? Every hostname on it goes offline until it is started again.')) return;
     setBusy(true);
     setError(null);
     try {
-      await scaleConnector(request, running ? 0 : DEFAULT_REPLICAS);
+      await scaleConnector(request, connector.name, running ? 0 : DEFAULT_REPLICAS);
       props.onChanged();
     } catch (e) {
       setError(message(e));
@@ -636,71 +641,126 @@ function RulesCard(props: { routes: TunnelRoute[] | null; status: ManagerStatus;
   );
 }
 
-// --- Namespace isolation -----------------------------------------------------------------------
+// --- Network isolation -------------------------------------------------------------------------
 
-function IsolationCard() {
-  const [rows, setRows] = useState<NamespaceIsolation[] | null>(null);
+function IsolationCard(props: { routes: TunnelRoute[] | null; connector: DeploymentState | null }) {
+  const [state, setState] = useState<Isolation | null>(null);
   const [denied, setDenied] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const viaTunnel = throughTunnel(window.location.hostname, props.routes ?? [], props.connector);
 
   const load = useCallback(
     () =>
       listIsolation(request).then(
-        list => (setRows(list), setDenied(null)),
+        s => (setState(s), setDenied(null)),
         e => setDenied(`Namespaces and their network policies could not be listed (${message(e)}). This needs cluster-admin.`)
       ),
     []
   );
   useEffect(() => void load(), [load]);
 
-  async function toggle(n: NamespaceIsolation) {
+  async function run(name: string, question: string, change: () => Promise<void>) {
+    if (!window.confirm(question)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await change();
+    } catch (e) {
+      setError(`${name}: ${message(e)}`);
+    }
+    await load();
+    setBusy(false);
+  }
+
+  function toggleStack(s: StackIsolation, on: boolean) {
+    const names = s.old.map(o => o.name).join(', ');
+    const question = !on
+      ? `Stop isolating ${s.title}? Any pod in the cluster can connect to it.${names ? ` This deletes the network policies the installer put in ${s.namespace}: ${names}.` : ''}`
+      : `Isolate ${s.title}? ${s.allows}${names ? ` This replaces the older policies in ${s.namespace}: ${names}.` : ''}`;
+    void run(s.title, question, () => setStackIsolation(request, s, on));
+  }
+
+  function toggleApp(n: NamespaceIsolation) {
     const question = n.isolated
       ? `Stop isolating ${n.name}? Pods in every other namespace can reach it again, unless another policy there blocks them.`
       : `Isolate ${n.name}? Only its own pods and this tunnel will reach it. Everything else is blocked: other namespaces, ` +
-        `load balancers, ingress controllers, and any other tunnel. Move hostnames that use those to this tunnel first.`;
-    if (!window.confirm(question)) return;
-    setBusy(n.name);
-    setError(null);
-    try {
-      await setIsolation(request, n.name, !n.isolated);
-    } catch (e) {
-      setError(`${n.name}: ${message(e)}`);
-    }
-    await load();
-    setBusy(null);
+        `load balancers, ingress controllers, and any other tunnel. Move hostnames that use those to this tunnel first.` +
+        (viaTunnel ? '' : ` You did not open this page through this tunnel: if ${n.name} carries your connection, you lose access.`);
+    void run(n.name, question, () => setIsolation(request, n.name, !n.isolated));
   }
 
   return (
-    <SectionBox title="Namespace Isolation">
+    <SectionBox title="Network Isolation">
       <Stack spacing={1}>
-        <Typography variant="body2" color="text.secondary">
-          An isolated namespace takes traffic only from its own pods and from this tunnel. Its outgoing traffic is not
-          limited. Leave it off for namespaces that serve the whole cluster (ingress controllers, cert-manager, monitoring).
-        </Typography>
         {denied && <Alert severity="info">{denied}</Alert>}
-        {!rows && !denied && <Loader title="Loading namespaces" />}
-        {rows?.map(n => (
-          <Stack key={n.name} direction="row" spacing={1} alignItems="center">
-            <Switch
-              checked={n.isolated}
-              disabled={busy !== null}
-              onChange={() => void toggle(n)}
-              inputProps={{ 'aria-label': `Isolate ${n.name}` }}
-            />
-            <Typography sx={{ minWidth: 220 }}>{n.name}</Typography>
-            {n.isolated && n.openedBy.length === 0 && stateLabel('Isolated')}
-            {n.isolated && n.openedBy.length > 0 && (
-              <>
-                {stateLabel('Partly open')}
-                <Typography variant="body2" color="text.secondary">
-                  also let in by its own network policy: {n.openedBy.join(', ')}
-                </Typography>
-              </>
+        {!state && !denied && <Loader title="Loading namespaces" />}
+        {state && (
+          <>
+            <Typography variant="subtitle2">App namespaces</Typography>
+            <Typography variant="body2" color="text.secondary">
+              An isolated namespace takes traffic only from its own pods and from this tunnel. Its outgoing traffic is not
+              limited. Leave it off for namespaces that serve the whole cluster (ingress controllers, cert-manager,
+              monitoring).
+            </Typography>
+            {state.apps.map(n => (
+              <Stack key={n.name} direction="row" spacing={1} alignItems="center">
+                <Switch
+                  checked={n.isolated}
+                  disabled={busy}
+                  onChange={() => toggleApp(n)}
+                  inputProps={{ 'aria-label': `Isolate ${n.name}` }}
+                />
+                <Typography sx={{ minWidth: 220 }}>{n.name}</Typography>
+                {n.isolated && stateLabel(n.openedBy.length ? 'Partly open' : 'Isolated')}
+                {n.isolated && n.openedBy.length > 0 && (
+                  <Typography variant="body2" color="text.secondary">
+                    also let in by its own network policy: {n.openedBy.join(', ')}
+                  </Typography>
+                )}
+              </Stack>
+            ))}
+            {state.apps.length === 0 && <Typography color="text.secondary">No app namespaces yet.</Typography>}
+
+            <Typography variant="subtitle2" sx={{ pt: 2 }}>
+              This stack
+            </Typography>
+            {!state.cilium && (
+              <Alert severity="info">These need a cluster that runs Cilium, as DigitalOcean&apos;s do.</Alert>
             )}
-          </Stack>
-        ))}
-        {rows?.length === 0 && <Typography color="text.secondary">No app namespaces yet.</Typography>}
+            {state.stack.map(s => {
+              const risky = s.id === 'headlamp' && !s.on && !viaTunnel;
+              return (
+                <Stack key={s.id} direction="row" spacing={1} alignItems="center">
+                  <Switch
+                    checked={s.on}
+                    disabled={busy || risky || (!s.on && !state.cilium)}
+                    onChange={() => toggleStack(s, !s.on)}
+                    inputProps={{ 'aria-label': `Isolate ${s.title}` }}
+                  />
+                  <Typography sx={{ minWidth: 220 }}>{s.title}</Typography>
+                  {s.on && stateLabel('Isolated')}
+                  <Typography variant="body2" color="text.secondary">
+                    {risky
+                      ? 'Open Headlamp through a hostname on this tunnel first; otherwise this would cut you off.'
+                      : s.old.length > 0
+                      ? s.id === 'tunnel'
+                        ? 'Set by an older install: it blocks hostnames of most app namespaces.'
+                        : 'Set by an older install.'
+                      : s.on
+                      ? s.allows
+                      : `When on: ${s.allows}`}
+                  </Typography>
+                  {s.old.length > 0 && (
+                    <Button size="small" disabled={busy || !state.cilium} onClick={() => toggleStack(s, true)}>
+                      Update
+                    </Button>
+                  )}
+                </Stack>
+              );
+            })}
+          </>
+        )}
         {error && (
           <Alert severity="error" onClose={() => setError(null)}>
             {error}
@@ -748,7 +808,7 @@ function TunnelPage() {
       <TunnelCard status={status} connector={connector} onChanged={refresh} />
       {status && <ConfigCard key={`${status.settings.accountId}/${status.settings.tunnelId}/${status.settings.tunnelName}`} status={status} onSaved={refresh} />}
       {status && <RulesCard routes={routes} status={status} onChanged={refresh} />}
-      <IsolationCard />
+      <IsolationCard routes={routes} connector={connector} />
     </>
   );
 }
