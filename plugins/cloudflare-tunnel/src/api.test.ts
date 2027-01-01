@@ -5,14 +5,21 @@ import {
   deleteRule,
   getStatus,
   hostnameOf,
+  isolationPolicy,
+  listIsolation,
   listServices,
   parseServiceUrl,
   Request,
   routeName,
   saveSettings,
   saveToken,
+  getConnector,
   scaleConnector,
   serviceUrl,
+  setIsolation,
+  setStackIsolation,
+  STACK,
+  throughTunnel,
   settingsData,
   splitHostname,
   toRoute,
@@ -116,6 +123,7 @@ describe('rules', () => {
       '/api/v1/services': {
         items: [
           { metadata: { namespace: 'z', name: 'b' }, spec: { ports: [{ port: 80, name: 'http' }, { port: 53, protocol: 'UDP' }] } },
+          { metadata: { namespace: 'default', name: 'kubernetes' }, spec: { ports: [{ port: 443 }] } },
           { metadata: { namespace: 'a', name: 'ext' }, spec: { type: 'ExternalName', ports: [{ port: 80 }] } },
           { metadata: { namespace: 'a', name: 'c' }, spec: { ports: [{ port: 4466 }] } },
         ],
@@ -127,27 +135,6 @@ describe('rules', () => {
     ]);
   });
 
-  it('lists only Services in namespaces labelled exposable, when namespaces can be listed', async () => {
-    const services = {
-      items: [
-        { metadata: { namespace: 'headlamp', name: 'headlamp' }, spec: { ports: [{ port: 4466 }] } },
-        { metadata: { namespace: 'kube-system', name: 'kube-dns' }, spec: { ports: [{ port: 53, protocol: 'TCP' }] } },
-      ],
-    };
-    const { request, calls } = fake({
-      '/api/v1/services': services,
-      '/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue': { items: [{ metadata: { name: 'headlamp' } }] },
-    });
-    expect((await listServices(request)).map(s => `${s.namespace}/${s.name}`)).toEqual(['headlamp/headlamp']);
-    expect(calls.map(c => c.path)).toContain('/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue');
-    // No permission to list namespaces: every Service is offered; the manager still refuses.
-    const denied: Request = async path => {
-      if (path.startsWith('/api/v1/namespaces')) throw Object.assign(new Error('forbidden'), { status: 403 });
-      return services;
-    };
-    expect(await listServices(denied)).toHaveLength(2);
-  });
-
   it('maps an object with no status to Pending', () => {
     expect(toRoute({ metadata: { name: 'x' }, spec: {} }).state).toBe('Pending');
   });
@@ -156,17 +143,142 @@ describe('rules', () => {
 describe('connector', () => {
   it('scales through the scale subresource, 0..10 only', async () => {
     const { request, calls, body } = fake();
-    await scaleConnector(request, 0);
+    await scaleConnector(request, 'cloudflared', 0);
     expect(calls[0].path).toBe('/apis/apps/v1/namespaces/cloudflare-tunnel/deployments/cloudflared/scale');
     expect(body(0)).toEqual({ spec: { replicas: 0 } });
-    await expect(scaleConnector(request, 11)).rejects.toThrow();
+    await expect(scaleConnector(request, 'cloudflared', 11)).rejects.toThrow();
     expect(calls).toHaveLength(1);
   });
 
+  it("takes the installer's own name before the usual one, which may be somebody else's tunnel", async () => {
+    const at = (names: string[], status = 404) => async (path: string) => {
+      const name = path.split('/').pop()!;
+      if (names.includes(name)) return { spec: { replicas: 2 }, status: { readyReplicas: 1 } };
+      throw Object.assign(new Error('no'), { status });
+    };
+    expect(await getConnector(at(['headlamp-cloudflared', 'cloudflared']))).toEqual({ name: 'headlamp-cloudflared', replicas: 2, ready: 1 });
+    expect((await getConnector(at(['cloudflared']))).name).toBe('cloudflared');
+    await expect(getConnector(at(['cloudflared'], 500))).rejects.toThrow();
+  });
+
   it('derives the tunnel state', () => {
-    expect(tunnelState({ replicas: 0, ready: 0 })).toBe('Stopped');
-    expect(tunnelState({ replicas: 2, ready: 0 })).toBe('Starting');
-    expect(tunnelState({ replicas: 2, ready: 1 })).toBe('Degraded');
-    expect(tunnelState({ replicas: 2, ready: 2 })).toBe('Running');
+    expect(tunnelState({ name: 'cloudflared', replicas: 0, ready: 0 })).toBe('Stopped');
+    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 0 })).toBe('Starting');
+    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 1 })).toBe('Degraded');
+    expect(tunnelState({ name: 'cloudflared', replicas: 2, ready: 2 })).toBe('Running');
+  });
+});
+
+describe('namespace isolation', () => {
+  const policy = (namespace: string, name: string, ingress: unknown[]) => ({ metadata: { namespace, name }, spec: { podSelector: {}, ingress } });
+  const nsPeer = (name: string) => ({ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': name } } });
+  const list = (names: string[], policies: unknown[]) =>
+    listIsolation(
+      fake({
+        '/api/v1/namespaces': { items: names.map(name => ({ metadata: { name } })) },
+        '/apis/networking.k8s.io/v1/networkpolicies': { items: policies },
+      }).request
+    );
+
+  it('turns on by creating one policy, off by deleting only that one', async () => {
+    const { request, calls, body } = fake();
+    await setIsolation(request, 'client-a', true);
+    await setIsolation(request, 'client-a', false);
+    const c = '/apis/networking.k8s.io/v1/namespaces/client-a/networkpolicies';
+    expect(calls.map(x => `${x.init?.method} ${x.path}`)).toEqual([`POST ${c}`, `DELETE ${c}/isolate-namespace`]);
+    expect(body(0)).toEqual(isolationPolicy('client-a'));
+  });
+
+  it('leaves the cluster namespaces and the bundle alone', async () => {
+    const { request, calls } = fake();
+    for (const ns of ['kube-system', 'headlamp', 'cloudflare-tunnel', 'keel', '../x']) await expect(setIsolation(request, ns, true)).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    expect((await list(['kube-system', 'headlamp', 'client-b', 'client-a'], [])).apps.map(n => n.name)).toEqual(['client-a', 'client-b']);
+  });
+
+  it('reports our policy, and only ours, as isolated', async () => {
+    const foreign = policy('b', 'isolate-namespace', []);
+    expect((await list(['a', 'b'], [isolationPolicy('a'), foreign])).apps).toEqual([
+      { name: 'a', isolated: true, openedBy: [] },
+      { name: 'b', isolated: false, openedBy: [] },
+    ]);
+  });
+
+  it('names the policies that still let other traffic in', async () => {
+    const policies = [
+      isolationPolicy('a'),
+      policy('a', 'default-deny', []),
+      policy('a', 'same-ns', [{ from: [{ podSelector: {} }] }]),
+      policy('a', 'tunnel', [{ from: [nsPeer('cloudflare-tunnel')] }]),
+      policy('a', 'self', [{ from: [nsPeer('a')] }]),
+      policy('a', 'everyone', [{}]),
+      policy('a', 'all-namespaces', [{ from: [{ namespaceSelector: {} }] }]),
+      policy('a', 'one-namespace', [{ from: [nsPeer('b')] }]),
+      policy('a', 'addresses', [{ from: [{ ipBlock: { cidr: '10.0.0.0/8' } }] }]),
+      policy('b', 'elsewhere', [{}]),
+    ];
+    expect((await list(['a'], policies)).apps[0].openedBy).toEqual(['everyone', 'all-namespaces', 'one-namespace', 'addresses']);
+  });
+});
+
+describe("the stack's own isolation", () => {
+  const NP = '/apis/networking.k8s.io/v1/networkpolicies';
+  const CNP = '/apis/cilium.io/v2/ciliumnetworkpolicies';
+  const names = { '/api/v1/namespaces': { items: ['headlamp', 'cloudflare-tunnel'].map(name => ({ metadata: { name } })) } };
+  const at = (namespace: string, list: string[]) => ({ items: list.map(name => ({ metadata: { name, namespace } })) });
+
+  it('is off on a fresh install, and only offers what is installed', async () => {
+    const s = await listIsolation(fake(names).request);
+    expect(s.stack.map(x => [x.id, x.on])).toEqual([['tunnel', false], ['headlamp', false]]);
+    expect(s.cilium).toBe(true);
+  });
+
+  it('without Cilium says so; any other failure is not taken for that', async () => {
+    const failing = (status: number): Request => async path => {
+      if (path === CNP) throw Object.assign(new Error('x'), { status });
+      return (names as Record<string, unknown>)[path] ?? {};
+    };
+    expect((await listIsolation(failing(404))).cilium).toBe(false);
+    await expect(listIsolation(failing(403))).rejects.toThrow();
+  });
+
+  it("shows an older install's policies as on, and removes them without cutting Headlamp off in between", async () => {
+    const { request, calls } = fake({
+      ...names,
+      [NP]: at('headlamp', ['allow-dns', 'default-deny', 'ingress-from-cloudflared', 'mine']),
+      [CNP]: at('headlamp', ['headlamp-to-apiserver']),
+    });
+    const hl = (await listIsolation(request)).stack.find(x => x.id === 'headlamp')!;
+    expect(hl.on).toBe(true);
+    calls.length = 0;
+    await setStackIsolation(request, hl, false);
+    expect(calls.map(c => c.path.split('/').pop())).toEqual(['rtg-headlamp', 'rtg-headlamp', 'default-deny', 'allow-dns', 'ingress-from-cloudflared', 'headlamp-to-apiserver']);
+    calls.length = 0;
+    await setStackIsolation(request, hl, true);
+    expect(calls.map(c => c.init!.method)).toEqual(['POST', 'POST', 'DELETE', 'DELETE', 'DELETE', 'DELETE']);
+    expect(calls[0].path).toContain('ciliumnetworkpolicies');
+  });
+
+  it("leaves a default-deny alone that did not come with ours", async () => {
+    const { request } = fake({ ...names, [NP]: at('cloudflare-tunnel', ['default-deny', 'allow-dns']) });
+    expect((await listIsolation(request)).stack[0]).toMatchObject({ on: false, old: [] });
+  });
+
+  it('selects only pods with both of our labels', () => {
+    for (const p of STACK.flatMap(s => s.policies)) {
+      expect(Object.keys((p.spec.podSelector ?? p.spec.endpointSelector).matchLabels)).toEqual(['app.kubernetes.io/name', 'app.kubernetes.io/part-of']);
+    }
+  });
+
+  it('knows whether this page came through our tunnel', () => {
+    const route = (hostname: string, state: 'Ready' | 'Conflict' = 'Ready', ns = 'headlamp') => ({ name: 'x', hostname, service: serviceUrl(ns, 'rtg-headlamp', 4466), state, message: '' });
+    const up = { name: 'cloudflared', replicas: 2, ready: 1 };
+    expect(throughTunnel('hl.example.org', [route('hl.example.org')], up)).toBe(true);
+    expect(throughTunnel('hl.example.org', [route('*.example.org')], up)).toBe(true);
+    expect(throughTunnel('localhost', [], null)).toBe(true);
+    expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Conflict')], up)).toBe(false);
+    expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Ready', 'apps')], up)).toBe(false);
+    expect(throughTunnel('hl.example.org', [route('hl.example.org')], { ...up, ready: 0 })).toBe(false);
+    expect(throughTunnel('old.example.org', [route('hl.example.org')], up)).toBe(false);
   });
 });

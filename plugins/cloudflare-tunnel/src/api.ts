@@ -3,8 +3,8 @@
 // signed-in person's own token and RBAC.
 //
 //   - Kubernetes objects: TunnelRoutes, the settings ConfigMap, the API-token Secret (written,
-//     never read: the browser never holds a saved token), cloudflared's scale, Services and the
-//     namespaces labelled exposable (the only ones a rule may target).
+//     never read: the browser never holds a saved token), cloudflared's scale, Services, and
+//     the NetworkPolicy that isolates a namespace.
 //   - The manager's API (accounts, tunnels, zones, status), through the API server's service
 //     proxy, because api.cloudflare.com does not answer browsers; the manager calls it with the
 //     saved token.
@@ -12,15 +12,15 @@
 // Route validation is the manager's own (backends/cloudflare-tunnel-manager/src/rules.ts,
 // imported, not copied), so the form refuses exactly what the manager would mark Invalid.
 
-import { EXPOSABLE_SELECTOR, validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
-
-export { EXPOSABLE_SELECTOR };
+import { validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
 
 export const GROUP = 'tunnel.risingtidegroup.github.io';
 export const VERSION = 'v1alpha1';
 export const NAMESPACE = 'cloudflare-tunnel';
 export const MANAGER = 'cloudflare-tunnel-manager';
-export const CONNECTOR = 'cloudflared';
+/** cloudflared's Deployment. The installer uses the first name where somebody else's tunnel shares the
+ *  namespace, so it is looked up first: the other one may be theirs. */
+export const CONNECTORS = ['headlamp-cloudflared', 'cloudflared'] as const;
 export const SETTINGS_CONFIGMAP = 'cloudflare-tunnel-settings';
 export const API_SECRET = 'cloudflare-api';
 export const DEFAULT_REPLICAS = 2;
@@ -144,19 +144,28 @@ export async function saveToken(r: Request, token: string): Promise<void> {
 // --- the connector (start / stop) -----------------------------------------------------------
 
 export interface DeploymentState {
+  name: string;
   replicas: number;
   ready: number;
 }
 
 export async function getConnector(r: Request): Promise<DeploymentState> {
-  const d = await r(`/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${CONNECTOR}`);
-  return { replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
+  const get = (name: string) => r(`/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}`);
+  let name: string = CONNECTORS[0];
+  const d = await get(name).catch(e => {
+    // Any other failure must not fall through to a Deployment that may not be ours. 403: an operator
+    // whose Role names only the usual one, which the installer changes along with the name.
+    const status = (e as { status?: number })?.status;
+    if (status !== 404 && status !== 403) throw e;
+    return get((name = CONNECTORS[1]));
+  });
+  return { name, replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
 }
 
-export async function scaleConnector(r: Request, replicas: number): Promise<void> {
+export async function scaleConnector(r: Request, name: string, replicas: number): Promise<void> {
   if (!Number.isInteger(replicas) || replicas < 0 || replicas > 10) throw new Error('replicas must be 0–10');
   await r(
-    `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${CONNECTOR}/scale`,
+    `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}/scale`,
     json('PATCH', { spec: { replicas } }, 'application/merge-patch+json')
   );
 }
@@ -177,25 +186,12 @@ export interface ServiceRef {
   ports: { name: string; port: number }[];
 }
 
-/**
- * The namespaces routes may target (labelled exposable), or null if this account may not list
- * namespaces; the manager still marks a route into any other namespace Invalid.
- */
-export async function listExposableNamespaces(r: Request): Promise<string[] | null> {
-  try {
-    const list = await r(`/api/v1/namespaces?labelSelector=${encodeURIComponent(EXPOSABLE_SELECTOR)}`);
-    return Array.isArray(list?.items) ? (list.items as any[]).map(n => n.metadata.name) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Services a rule can target: only those in exposable namespaces when those can be listed. */
+/** Services a rule can target, in every namespace; not the API server's own (rules.ts refuses it). */
 export async function listServices(r: Request): Promise<ServiceRef[]> {
-  const [list, exposable] = await Promise.all([r('/api/v1/services'), listExposableNamespaces(r)]);
+  const list = await r('/api/v1/services');
   return ((list?.items ?? []) as any[])
     .filter(s => s?.spec?.type !== 'ExternalName' && (s?.spec?.ports ?? []).length > 0)
-    .filter(s => !exposable || exposable.includes(s.metadata.namespace))
+    .filter(s => !(s.metadata.namespace === 'default' && s.metadata.name === 'kubernetes'))
     .map(s => ({
       namespace: s.metadata.namespace,
       name: s.metadata.name,
@@ -322,4 +318,286 @@ export async function updateRule(r: Request, name: string, rule: RuleInput, zone
 export async function deleteRule(r: Request, name: string): Promise<void> {
   if (!NAME_RE.test(name)) throw new Error('bad rule name');
   await r(`${routesPath}/${name}`, { method: 'DELETE' });
+}
+
+// --- network isolation: nothing is enforced until somebody switches it on here -----------------
+// One NetworkPolicy per app namespace, and one set per part of the stack (STACK below).
+
+export const ISOLATION_POLICY = 'isolate-namespace';
+const MANAGED_BY = 'app.kubernetes.io/managed-by';
+const PLUGIN = 'headlamp-cloudflare-tunnel';
+const NS_NAME = 'kubernetes.io/metadata.name';
+
+/** Our pods carry both labels; another tunnel or Keel may carry the first one too. */
+const ours = (name: string) => ({ 'app.kubernetes.io/name': name, 'app.kubernetes.io/part-of': 'headlamp-plugins' });
+const fromTunnel = { namespaceSelector: { matchLabels: { [NS_NAME]: NAMESPACE } }, podSelector: { matchLabels: ours('cloudflared') } };
+
+/** Not app namespaces: the cluster's own, and the stack's, which have their own switches (STACK). */
+const NOT_OFFERED = ['kube-system', 'kube-public', 'kube-node-lease', NAMESPACE, 'headlamp', 'keel'];
+
+export interface NamespaceIsolation {
+  name: string;
+  /** Our policy is there. */
+  isolated: boolean;
+  /** Policies that let in traffic from outside the namespace anyway (policies only ever add). */
+  openedBy: string[];
+}
+
+/** Ingress only: from the namespace itself and from our cloudflared. Outgoing traffic is not limited. */
+export function isolationPolicy(namespace: string) {
+  return {
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: { name: ISOLATION_POLICY, namespace, labels: { [MANAGED_BY]: PLUGIN } },
+    spec: {
+      podSelector: {},
+      policyTypes: ['Ingress'],
+      ingress: [
+        {
+          from: [
+            { podSelector: {} },
+            fromTunnel,
+          ],
+        },
+      ],
+    },
+  };
+}
+
+const isOurs = (p: any, name: string) => p?.metadata?.name === name && p?.metadata?.labels?.[MANAGED_BY] === PLUGIN;
+
+/** Does this policy let in anything besides the namespace's own pods and the cloudflare-tunnel namespace? */
+function admitsOthers(p: any): boolean {
+  const own = p.metadata.namespace;
+  return ((p?.spec?.ingress ?? []) as any[]).some(rule => {
+    const from = (rule?.from ?? []) as any[];
+    if (from.length === 0) return true; // no "from" = everyone
+    return from.some(peer => {
+      if (peer.ipBlock) return true;
+      if (!peer.namespaceSelector) return false; // pods of the same namespace
+      const { matchLabels = {}, matchExpressions = [] } = peer.namespaceSelector;
+      const only = matchLabels[NS_NAME];
+      return !(matchExpressions.length === 0 && (only === own || only === NAMESPACE));
+    });
+  });
+}
+
+export interface Isolation {
+  stack: StackIsolation[];
+  apps: NamespaceIsolation[];
+  /** The stack's switches need Cilium's policies: a plain NetworkPolicy cannot name the API server. */
+  cilium: boolean;
+}
+
+export async function listIsolation(r: Request): Promise<Isolation> {
+  const [namespaces, policies, cilium] = await Promise.all([
+    r('/api/v1/namespaces'),
+    r(NETPOLS),
+    r(CILIUM).catch(e => {
+      if (isNotFound(e)) return null; // no such API: the cluster does not run Cilium
+      throw e;
+    }),
+  ]);
+  const all = (policies?.items ?? []) as any[];
+  const names = ((namespaces?.items ?? []) as any[]).map(n => n.metadata.name as string);
+  return {
+    stack: STACK.filter(s => names.includes(s.namespace)).map(s => stackState(s, all, (cilium?.items ?? []) as any[])),
+    apps: appStates(names, all),
+    cilium: cilium !== null,
+  };
+}
+
+function appStates(names: string[], all: any[]): NamespaceIsolation[] {
+  return names
+    .filter(name => !NOT_OFFERED.includes(name))
+    .sort((a, b) => a.localeCompare(b))
+    .map(name => {
+      const here = all.filter(p => p.metadata.namespace === name);
+      return {
+        name,
+        isolated: here.some(p => isOurs(p, ISOLATION_POLICY)),
+        openedBy: here.filter(admitsOthers).map(p => p.metadata.name as string),
+      };
+    });
+}
+
+export async function setIsolation(r: Request, namespace: string, on: boolean): Promise<void> {
+  if (!NAME_RE.test(namespace) || NOT_OFFERED.includes(namespace)) throw new Error(`${namespace} cannot be changed here`);
+  const collection = `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
+  if (on) await r(collection, json('POST', isolationPolicy(namespace)));
+  else await r(`${collection}/${ISOLATION_POLICY}`, { method: 'DELETE' });
+}
+
+// --- the stack's own pods: the tunnel, Headlamp, Keel -------------------------------------------
+
+const NETPOLS = '/apis/networking.k8s.io/v1/networkpolicies';
+const CILIUM = '/apis/cilium.io/v2/ciliumnetworkpolicies';
+const collectionOf = (kind: string, namespace: string) =>
+  kind === 'CiliumNetworkPolicy'
+    ? `/apis/cilium.io/v2/namespaces/${namespace}/ciliumnetworkpolicies`
+    : `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
+
+export type StackId = 'tunnel' | 'headlamp' | 'keel';
+interface Stack {
+  id: StackId;
+  title: string;
+  namespace: string;
+  /** What is still allowed when it is on. */
+  allows: string;
+  /** In the order they are created: a Cilium policy that lets a pod reach the API server comes first. */
+  policies: any[];
+  /**
+   * What install.yaml used to apply, in the order it is safe to delete. default-deny goes first and
+   * allow-dns second, because a policy that is left alone also blocks what it does not name.
+   */
+  old: { kind: string; name: string }[];
+}
+
+// "The internet" is every address MINUS the private ranges: never another pod, a node or cloud metadata.
+const INTERNET = {
+  ipBlock: { cidr: '0.0.0.0/0', except: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16'] },
+};
+const HTTPS = [{ protocol: 'TCP', port: 443 }];
+const DNS = {
+  to: [{ namespaceSelector: { matchLabels: { [NS_NAME]: 'kube-system' } }, podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } } }],
+  ports: [
+    { protocol: 'UDP', port: 53 },
+    { protocol: 'TCP', port: 53 },
+  ],
+};
+const meta = (app: string, namespace: string) => ({ name: `rtg-${app}`, namespace, labels: { [MANAGED_BY]: PLUGIN } });
+const netpol = (app: string, namespace: string, ingress: unknown[], egress: unknown[]) => ({
+  apiVersion: 'networking.k8s.io/v1',
+  kind: 'NetworkPolicy',
+  metadata: meta(app, namespace),
+  spec: { podSelector: { matchLabels: ours(app) }, policyTypes: ['Ingress', 'Egress'], ingress, egress },
+});
+const toApiServer = (app: string, namespace: string, ingress?: unknown[]) => ({
+  apiVersion: 'cilium.io/v2',
+  kind: 'CiliumNetworkPolicy',
+  metadata: meta(app, namespace),
+  spec: {
+    endpointSelector: { matchLabels: ours(app) },
+    ...(ingress ? { ingress } : {}),
+    egress: [{ toEntities: ['kube-apiserver'], toPorts: [{ ports: ['443', '6443'].map(port => ({ port, protocol: 'TCP' })) }] }],
+  },
+});
+// The manager is called through the API server's service proxy, which on DigitalOcean arrives from
+// the control plane, the konnectivity agent or the node.
+const MANAGER_PORT = [{ ports: [{ port: '8080', protocol: 'TCP' }] }];
+const fromApiServer = [
+  { fromEntities: ['kube-apiserver', 'host', 'remote-node'], toPorts: MANAGER_PORT },
+  {
+    fromEndpoints: [{ matchLabels: { 'k8s:io.kubernetes.pod.namespace': 'kube-system', 'k8s-app': 'konnectivity-agent' } }],
+    toPorts: MANAGER_PORT,
+  },
+];
+const oldNames = (names: string[], cilium: string[]) => [
+  ...['default-deny', 'allow-dns'].map(name => ({ kind: 'NetworkPolicy', name })),
+  ...names.map(name => ({ kind: 'NetworkPolicy', name })),
+  ...cilium.map(name => ({ kind: 'CiliumNetworkPolicy', name })),
+];
+
+export const STACK: Stack[] = [
+  {
+    id: 'tunnel',
+    title: 'Cloudflare Tunnel',
+    namespace: NAMESPACE,
+    allows: 'The tunnel reaches Cloudflare and any app; nothing else in the cluster can connect to it or to its manager.',
+    policies: [
+      netpol('cloudflared', NAMESPACE, [], [{ to: [INTERNET] }, { to: [{ namespaceSelector: {} }] }]),
+      toApiServer(MANAGER, NAMESPACE, fromApiServer),
+      netpol(MANAGER, NAMESPACE, [], [{ to: [INTERNET], ports: HTTPS }, DNS]),
+    ],
+    old: oldNames(
+      ['cloudflared-egress', 'cloudflare-tunnel-manager-egress'],
+      ['cloudflare-tunnel-manager-to-apiserver', 'cloudflare-tunnel-manager-from-apiserver']
+    ),
+  },
+  {
+    id: 'headlamp',
+    title: 'Headlamp',
+    namespace: 'headlamp',
+    allows: 'Headlamp is reached only through this tunnel, and reaches only the Kubernetes API.',
+    policies: [toApiServer('headlamp', 'headlamp'), netpol('headlamp', 'headlamp', [{ from: [fromTunnel], ports: [{ protocol: 'TCP', port: 4466 }] }], [DNS])],
+    old: oldNames(['ingress-from-cloudflared'], ['headlamp-to-apiserver']),
+  },
+  {
+    id: 'keel',
+    title: 'Keel',
+    namespace: 'keel',
+    allows: 'Keel is reached only through this tunnel (webhooks), and reaches only registries and the Kubernetes API.',
+    policies: [
+      toApiServer('keel', 'keel'),
+      netpol('keel', 'keel', [{ from: [fromTunnel], ports: [{ protocol: 'TCP', port: 9300 }] }], [{ to: [INTERNET], ports: HTTPS }, DNS]),
+    ],
+    old: oldNames(['keel-egress', 'ingress-from-cloudflared'], ['keel-to-apiserver']),
+  },
+];
+
+export interface StackIsolation {
+  id: StackId;
+  title: string;
+  namespace: string;
+  allows: string;
+  on: boolean;
+  /** Policies an older install.yaml applied that are still there, in the order to delete them. */
+  old: { kind: string; name: string }[];
+}
+
+function stackState(s: Stack, netpols: any[], cilium: any[]): StackIsolation {
+  const there = (kind: string, test: (p: any) => boolean) =>
+    (kind === 'CiliumNetworkPolicy' ? cilium : netpols).some(p => p.metadata.namespace === s.namespace && test(p));
+  const old = s.old.filter(o => there(o.kind, p => p.metadata.name === o.name));
+  // The generic names alone could be somebody else's.
+  const oursToo = old.some(o => o.name !== 'default-deny' && o.name !== 'allow-dns');
+  const current = s.policies.some(w => there(w.kind, p => isOurs(p, w.metadata.name)));
+  const { id, title, namespace, allows } = s;
+  return { id, title, namespace, allows, on: current || oursToo, old: oursToo ? old : [] };
+}
+
+async function remove(r: Request, kind: string, namespace: string, name: string) {
+  await r(`${collectionOf(kind, namespace)}/${name}`, { method: 'DELETE' }).catch(e => {
+    if (!isNotFound(e)) throw e;
+  });
+}
+
+/**
+ * On: creates ours, then removes the older install's, so nothing is cut off in between (policies
+ * add up). Off: removes both. Either can be repeated after a failure.
+ */
+export async function setStackIsolation(r: Request, state: StackIsolation, on: boolean): Promise<void> {
+  const s = STACK.find(x => x.id === state.id)!;
+  if (on) {
+    for (const p of s.policies) {
+      await r(
+        collectionOf(p.kind, s.namespace),
+        json('POST', p)
+      ).catch(e => {
+        if ((e as { status?: number })?.status !== 409) throw e; // already there
+      });
+    }
+  } else {
+    // The reverse order: a pod keeps its way to the API server until nothing blocks it.
+    for (const p of [...s.policies].reverse()) await remove(r, p.kind, s.namespace, p.metadata.name);
+  }
+  for (const o of state.old) await remove(r, o.kind, s.namespace, o.name);
+}
+
+/**
+ * Is this page open through our tunnel (or a port-forward, which no policy blocks)? If not,
+ * closing Headlamp to everything but the tunnel would cut off the person doing it.
+ */
+export function throughTunnel(host: string, routes: TunnelRoute[], connector: DeploymentState | null): boolean {
+  if (host === 'localhost' || host === '127.0.0.1') return true;
+  return (
+    !!connector &&
+    connector.ready > 0 &&
+    routes.some(
+      x =>
+        x.state === 'Ready' &&
+        parseServiceUrl(x.service)?.namespace === 'headlamp' &&
+        (x.hostname === host || (x.hostname.startsWith('*.') && host.endsWith(x.hostname.slice(1))))
+    )
+  );
 }

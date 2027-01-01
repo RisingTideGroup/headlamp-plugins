@@ -19,6 +19,8 @@ call with the signed-in person's own credentials (bind `cloudflare-tunnel-operat
 | **Config → Save** | Saves the settings and runs a pass at once. | `PATCH` (`POST` only if missing) ConfigMap `cloudflare-tunnel-settings`; manager `POST /api/reconcile` |
 | **Cloudflare Tunnel Rules** | Each rule: `https://host` (open, copy) → `namespace/service:port`, its state (hover for the manager's message), **Edit**, **Remove** (asks first). | `GET/PATCH/DELETE …/tunnelroutes` |
 | **Add Tunnel Rule** | Subdomain (empty = the domain itself, `*` = wildcard), Domain (the allowed zones), Service and Internal Port (picked from the cluster's Services), optional path, HTTPS to the Service. Refuses what the manager would mark Invalid. | `POST …/tunnelroutes` |
+| **Network Isolation → App namespaces** | A switch per namespace, off until used. On: only its own pods and this tunnel's `cloudflared` reach it. Names any other NetworkPolicy there that still lets traffic in (Cilium's own kinds are not checked). Needs cluster-admin. | `POST/DELETE …/networkpolicies/isolate-namespace` |
+| **Network Isolation → This stack** | The same for the tunnel, Headlamp and Keel, and limits what they can reach (`STACK` in `src/api.ts`). Selects only our own pods. Policies an older `install.yaml` applied show as on; **Update** replaces them. Headlamp's cannot be switched on unless the page was opened through this tunnel. Needs Cilium. | `POST/DELETE …/networkpolicies/rtg-*`, `…/ciliumnetworkpolicies/rtg-*` |
 
 ## Files
 
