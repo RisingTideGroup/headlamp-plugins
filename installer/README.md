@@ -48,7 +48,7 @@ Where a name is taken, ours uses another, because two objects of one kind cannot
 
 | Taken | Ours |
 |---|---|
-| Deployment `cloudflared` or Secret `cloudflared-token` | `headlamp-cloudflared`, `headlamp-cloudflared-token` |
+| Deployment `cloudflared` or Secret `cloudflared-token` | none if that tunnel can be adopted (see below), else `headlamp-cloudflared`; `headlamp-cloudflared-token` |
 | Deployment or Service `headlamp` | `rtg-headlamp` |
 
 On such a cluster, apply newer bundles with this script, not with `kubectl apply`, which would use the usual names.
@@ -78,18 +78,19 @@ a Keel that shares its Deployment with another container, and stops before chang
 To bring back the old Keel, pause ours on the Keel page, then `kubectl apply -f old-keel-....json`. If the old
 one was itself called `keel/keel`, delete ours first: `kubectl -n keel delete deployment/keel service/keel`.
 
-**A Cloudflare Tunnel keeps running next to ours**, in any namespace. To move a hostname to ours:
+**A `cloudflared` Deployment already in namespace `cloudflare-tunnel` is adopted.** It keeps running as it
+is and ours is not installed: its tunnel becomes the cluster's tunnel, and Headlamp's hostname is added to
+it. Its other routes and DNS records stay as they are (`TUNNEL_ADOPT=keep`); Headlamp > **Cloudflare Tunnel**
+lists them and can import them as rules. The script reads the tunnel's id from that Deployment's tunnel
+token, and never prints or stores the token. `-Tunnel` is then not used.
 
-1. In Headlamp > **Cloudflare Tunnel**, add a rule for it. It shows Conflict: its DNS still points to the old tunnel.
-   If the app's namespace has network policies of its own, allow ingress from pods `cloudflared` in
-   namespace `cloudflare-tunnel`; a policy that admits only the old tunnel's namespace blocks ours.
-2. In Cloudflare's DNS, edit that record's target to `<id of our tunnel>.cfargotunnel.com` (the page shows
-   the id). Edit, do not delete: a missing name can be remembered for 30 minutes. The rule turns Ready within
-   about 30 seconds; until then the hostname answers 404.
-3. When all are moved, scale the old `cloudflared` to 0.
+It cannot adopt a tunnel whose routes are in a file of its own, one in another Cloudflare account than the
+hostname's, or any if the cluster is already set to another tunnel. It then says why, and ours runs next to it.
+With `-Hostname none` it cannot ask Cloudflare where the routes are; the manager checks that once it has a token.
 
-Do not switch **Config** to the old tunnel instead: the hostnames already on our tunnel, Headlamp's
-own included, would show Conflict and stop working.
+**Any other Cloudflare Tunnel keeps running next to ours**, in any namespace. Headlamp > **Cloudflare Tunnel**
+can take one over with its routes. An app whose namespace has network policies of its own must allow ingress from
+namespace `cloudflare-tunnel`; a policy that admits only the old tunnel's namespace blocks ours.
 
 ## Tokens
 
@@ -100,7 +101,7 @@ Typed at a hidden prompt or taken from the environment; never a parameter, never
 | `CLOUDFLARE_API_TOKEN` | Account: Cloudflare Tunnel Edit; Zone: Zone Read, DNS Edit | In Secret `cloudflare-api`, for the tunnel manager |
 | `DIGITALOCEAN_ACCESS_TOKEN` | `kubernetes:read`, `kubernetes:update`, `nat_gateway:read` | No |
 
-A tunnel token is not needed: the manager creates the tunnel and writes that token itself.
+A tunnel token is not needed: the manager gets it from Cloudflare.
 
 ## Parameters
 

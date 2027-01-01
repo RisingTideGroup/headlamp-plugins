@@ -155,7 +155,7 @@ try {
             $ns, $name = $w -split '/'; $d = Get-Object deployment $name $ns; if (-not $d) { continue }; $n = [int]$d.spec.replicas
             Set-Status deployment $ns $name @{ observedGeneration = $d.metadata.generation; replicas = $n; updatedReplicas = $n; readyReplicas = $n; availableReplicas = $n }
         }
-        $ready = (Get-Object secret cloudflare-api $TunnelNs).data.CLOUDFLARE_API_TOKEN -and (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data.TUNNEL_NAME
+        $ready = (Get-Object secret cloudflare-api $TunnelNs).data.CLOUDFLARE_API_TOKEN -and "$((Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data | ForEach-Object { $_.TUNNEL_NAME; $_.TUNNEL_ID })".Trim()
         if ($ready) { foreach ($r in (Get-Object tunnelroutes -Namespace $TunnelNs).items) { Set-Status tunnelroute $TunnelNs $r.metadata.name @{ state = 'Ready'; message = 'ok' } } }
     }
     function Invoke-Api($Base, $Token, $Method, $Path, $Body) {
@@ -168,6 +168,7 @@ try {
             'PUT /kubernetes/clusters/c1' { $script:Firewall = $Body.control_plane_firewall.allowed_addresses; $script:On = $Body.control_plane_firewall.enabled; @{} }
             'GET /vpc_nat_gateways*' { @{ vpc_nat_gateways = @((& $gw $script:NatVpc 192.0.2.10), (& $gw v2 192.0.2.99)) } }
             'GET /zones*' { @{ result = @(@{ name = 'example.com'; name_servers = @('127.0.0.1', '127.0.0.1'); account = @{ id = 'acct'; name = 'Acme' } }) } }
+            "GET /accounts/acct/cfd_tunnel/$($script:TheirId)" { @{ result = @{ id = $script:TheirId; name = 'old-tunnel'; config_src = $script:Source } } }
             'GET /accounts/acct/cfd_tunnel*name=taken*' { @{ result = @(@{ name = 'taken' }) } }
             'GET /accounts/acct/cfd_tunnel*' { @{ result = @() } }
             default { throw "no such call: $_" }
@@ -415,7 +416,7 @@ spec:
         $null = Invoke-Kube 'replace', '--raw', "/api/v1/namespaces/$Name/finalize", '-f', '-' -InputText ($gone | ConvertTo-Json -Depth 10 -Compress)
     }
     foreach ($ns in $TunnelNs, 'headlamp') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
-    Objects @"
+    $taken = @"
 apiVersion: v1
 kind: Secret
 metadata: { name: cloudflared-token, namespace: $TunnelNs }
@@ -449,12 +450,16 @@ spec:
     metadata: { labels: { app.kubernetes.io/name: cloudflared } }
     spec: { containers: [{ name: cloudflared, image: 'cloudflare/cloudflared:2026.1.0', env: [{ name: TUNNEL_TOKEN, valueFrom: { secretKeyRef: { name: cloudflared-token, key: token } } }] }] }
 "@
-    $theirs = { foreach ($o in "deployment cloudflared $TunnelNs", "secret cloudflared-token $TunnelNs", 'deployment headlamp headlamp', 'service headlamp headlamp') { $k, $n, $ns = $o -split ' '; (Get-Object $k $n $ns).metadata.resourceVersion } }
+    Objects $taken
+    function New-Process { # what a run picks is gone when it ends
+        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnel = $null; $script:Adopted = $false; $script:Workloads = $usual
+    }
+    $theirs = { foreach ($o in "deployment cloudflared $TunnelNs", "secret cloudflared-token $TunnelNs", 'deployment headlamp headlamp', 'service headlamp headlamp') { $k, $n, $ns = $o -split ' '; $m = (Get-Object $k $n $ns).metadata; if ($k -eq 'deployment') { "$($m.uid)/$($m.generation)" } else { $m.resourceVersion } } } # a Deployment's version also moves with its status
     $theirsBefore = & $theirs
     $usual = $Workloads; $Hostname = 'headlamp.example.com'
     foreach ($turn in 'first run', 'second run') {
-        $Connector = 'cloudflared'; $Headlamp = 'headlamp'; $Workloads = $usual # as in a new process
-        Run 'y y'
+        New-Process; Run 'y y'
+        if ($turn -eq 'first run') { Assert 'a tunnel token that cannot be read: not adopted, and it says so' (($script:Said -join ' ') -like '*not adopted: its tunnel token cannot be read*') }
         Assert "${turn}: installed next to their tunnel" ($script:Said[-1] -like '*Done: https://*' -and ($script:Said -join ' ') -like "*Tunnel already here: $TunnelNs/cloudflared*")
         Same '  theirs untouched' "$(& $theirs)" "$theirsBefore"
         if ($turn -eq 'first run') { $generation = (Get-Object deployment headlamp-cloudflared $TunnelNs).metadata.generation }
@@ -470,6 +475,53 @@ spec:
     Same '  through a Service that finds only ours' ((Get-Object service rtg-headlamp headlamp).spec.selector | ConvertTo-Json -Compress) '{"app.kubernetes.io/name":"headlamp","app.kubernetes.io/part-of":"headlamp-plugins"}'
     $sa = (Get-Object deployment rtg-headlamp headlamp).spec.template.spec.serviceAccountName
     Same '  with its own ServiceAccount' "$sa $((Get-Object serviceaccount $sa headlamp).metadata.name)" 'rtg-headlamp rtg-headlamp'
+
+    # --- their tunnel adopted ---
+    $script:TheirId = '11111111-2222-3333-4444-555555555555'; $script:Source = 'cloudflare'
+    function Token($Account) { Secret64 "{`"a`":`"$Account`",`"t`":`"$script:TheirId`",`"s`":`"tunnel-secret`"}" }
+    function Reset-Theirs($Account) {
+        New-Process
+        foreach ($ns in $TunnelNs, 'headlamp') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
+        Objects $taken.Replace((Secret64 theirs), (Secret64 (Token $Account)))
+        $null = Invoke-Kube 'patch', 'deployment/cloudflared', '-n', $TunnelNs, '-p', '{"spec":{"replicas":3}}'
+        $script:TheirsBefore = & $theirs
+    }
+    function Get-Settings { $s = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data; "$($s.CLOUDFLARE_ACCOUNT_ID) $($s.TUNNEL_ID) $($s.TUNNEL_NAME) $($s.TUNNEL_ADOPT)" }
+
+    Reset-Theirs acct
+    foreach ($turn in 'first run', 'second run') {
+        New-Process; Run 'y y'; $plan = $script:Said -join "`n"
+        Assert "${turn}: their tunnel is adopted" ($plan.Contains("$TunnelNs/cloudflared. It is adopted") -and $plan.Contains('Tunnel:  old-tunnel') -and $plan.Contains('-Tunnel test is not used') -and $script:Said[-1] -like '*Done: https://*')
+        Assert '  no second cloudflared' (-not (Get-Object deployment headlamp-cloudflared $TunnelNs))
+        Same '  theirs untouched' "$(& $theirs)" "$script:TheirsBefore"
+        Same '  the manager has that tunnel, and keeps its routes' (Get-Settings) "acct $script:TheirId  keep"
+        foreach ($s in 'tunnel-secret', (Token acct)) { Assert '  its token is not printed' (-not $plan.Contains($s)) }
+    }
+    Same '  the manager writes another Secret' (@((Get-Object deployment cloudflare-tunnel-manager $TunnelNs).spec.template.spec.containers[0].env | Where-Object { $_.name -eq 'TOKEN_SECRET_NAME' })[0].value) headlamp-cloudflared-token
+    Assert '  and may' (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs headlamp-cloudflared-token)
+    Assert '  but not theirs' (-not (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs cloudflared-token))
+    $may = (Get-Object role cloudflare-tunnel-operator $TunnelNs).rules | Where-Object { $_.resources -contains 'deployments/scale' }
+    Same '  the page may start and stop theirs' $may.resourceNames cloudflared
+
+    Reset-Theirs acct; $Hostname = 'none'; Run 'y y'; $Hostname = 'headlamp.example.com'
+    Same 'without a hostname: adopted too' "$(Get-Settings) $(& $theirs)" "acct $script:TheirId  keep $script:TheirsBefore"
+    Assert '  no second cloudflared' (-not (Get-Object deployment headlamp-cloudflared $TunnelNs))
+
+    $script:Source = 'local'
+    foreach ($case in @('acct', 'its routes are in a file'), @('other', 'its tunnel is in another Cloudflare account')) {
+        Reset-Theirs $case[0]; Run 'y y'
+        Assert "not adopted: $($case[1])" ($script:Said -join ' ').Contains("It is not adopted: $($case[1])")
+        Assert '  ours runs next to it' ([bool](Get-Object deployment headlamp-cloudflared $TunnelNs))
+        Same '  theirs untouched, with a tunnel of our own' "$(Get-Settings) $(& $theirs)" "acct  test  $script:TheirsBefore"
+    }
+
+    # Every way to hand cloudflared its token.
+    foreach ($c in "args: [tunnel, run, --token, '$(Token a1)']", "args: [tunnel, run, '--token=$(Token a1)']", "command: [sh, -c, 'cloudflared tunnel run --token `$T']`n  env: [{ name: T, value: '$(Token a1)' }]",
+        "args: [tunnel, --token, '`$(T)']`n  env: [{ name: T, value: '$(Token a1)' }]", "env: [{ name: TUNNEL_TOKEN, value: '$(Token a1)' }]") {
+        $pod = Invoke-Kube 'create', '--dry-run=server', '-o', 'json', '-f', '-' -InputText "apiVersion: apps/v1`nkind: Deployment`nmetadata: { name: t, namespace: default }`nspec:`n selector: { matchLabels: { a: b } }`n template:`n  metadata: { labels: { a: b } }`n  spec:`n   containers:`n   - name: c`n     image: cloudflare/cloudflared:latest`n     $($c.Replace("`n  ", "`n     "))`n" | ConvertFrom-Json
+        $found = Get-TunnelOf $pod
+        Same "tunnel of: $(($c -split '[''`n]')[0])" "$($found.Account) $($found.Id)" "a1 $script:TheirId"
+    }
     Same 'setup made no network policies' @((Get-Object networkpolicies -Namespace '*').items).Count 0
     Same '  and no Pod Security level' (@((Get-Object namespaces).items | Where-Object { $_.metadata.labels.'pod-security.kubernetes.io/enforce' }).Count) 0
 

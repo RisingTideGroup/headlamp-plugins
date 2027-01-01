@@ -31,7 +31,10 @@ $TunnelNs = 'cloudflare-tunnel'
 $Workloads = 'headlamp/headlamp', 'cloudflare-tunnel/cloudflare-tunnel-manager', 'cloudflare-tunnel/cloudflared', 'keel/keel'
 $WaitSeconds = 300
 $Connector = 'cloudflared'               # names of our Deployments; others where these are taken (Select-Names)
+$TokenSecret = 'cloudflared-token'
 $Headlamp = 'headlamp'
+$TheirTunnel = $null                          # the tunnel of a cloudflared that has our Deployment's name (Get-Adoption)
+$Adopted = $false                        # it is the cluster's tunnel, so ours is not installed
 
 # --- questions ------------------------------------------------------------------------------
 
@@ -363,9 +366,11 @@ function Get-Publication($DefaultTunnel) {
     }
 
     # The tunnel the cluster already uses, else a new name nobody has: two clusters must not share one.
+    Get-Adoption $token $account
     $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
     if ($set.CLOUDFLARE_ACCOUNT_ID -and $set.CLOUDFLARE_ACCOUNT_ID -ne $account) { throw "The cluster's tunnel is in another Cloudflare account than $($zone.name)" }
     $tunnelName = "$($set.TUNNEL_NAME)$($set.TUNNEL_ID)"
+    if ($Adopted) { $tunnelName = $TheirTunnel.Name }
     $newTunnel = -not $tunnelName
     if ($newTunnel) {
         $tunnelName = Read-Value 'Name for the new tunnel' $Tunnel $DefaultTunnel {
@@ -390,7 +395,7 @@ function Get-Publication($DefaultTunnel) {
 function Publish-Headlamp($P) {
     $url = "https://$($P.Name)"
     Set-Data secret $TunnelNs cloudflare-api @{ CLOUDFLARE_API_TOKEN = $P.Token }
-    if ($P.NewTunnel) { Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $P.Account; TUNNEL_NAME = $P.Tunnel } }
+    if ($P.NewTunnel -and -not $Adopted) { Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $P.Account; TUNNEL_NAME = $P.Tunnel } }
     $null = Invoke-Kube 'apply', '-f', '-' -InputText (@{
             apiVersion = 'tunnel.risingtidegroup.github.io/v1alpha1'; kind = 'TunnelRoute'
             metadata = @{ name = $P.Route; namespace = $TunnelNs }
@@ -432,6 +437,7 @@ function Get-Bundle {
     }
     Write-Host "  from $file"
     $parts = foreach ($part in $yaml.Replace("`r`n", "`n") -split '(?m)^---\n') {
+        if ($Adopted -and $part -cmatch '(?m)^kind: Deployment$' -and $part -cmatch '(?m)^  name: cloudflared$') { continue }
         $part = Rename-Ours $part
         if ($part -match '(?m)^kind: Deployment$') {
             $name = [regex]::Match($part, '(?m)^  name: (\S+)').Groups[1].Value
@@ -446,9 +452,9 @@ function Get-Bundle {
 # One object of the bundle, under the other names where the usual ones are taken.
 function Rename-Ours($Part) {
     $labels = "`$1matchLabels:`n`$1  app.kubernetes.io/part-of: headlamp-plugins`n"
-    if ($Connector -ne 'cloudflared' -and $Part -match "(?m)^  namespace: $TunnelNs$") {
-        $Part = $Part -creplace '(?m)\bcloudflared-token$', "$Connector-token" -creplace '(?m)^  - cloudflared$', "  - $Connector"
-        if ($Part -cmatch '(?m)^  name: cloudflared$') { $Part = $Part -creplace '(?m)^  name: cloudflared$', "  name: $Connector" -creplace '(?m)^( +)matchLabels:\n', $labels }
+    if ($Part -match "(?m)^  namespace: $TunnelNs$") {
+        $Part = $Part -creplace '(?m)\bcloudflared-token$', $TokenSecret -creplace '(?m)^  - cloudflared$', "  - $Connector"
+        if ($Connector -ne 'cloudflared' -and $Part -cmatch '(?m)^  name: cloudflared$') { $Part = $Part -creplace '(?m)^  name: cloudflared$', "  name: $Connector" -creplace '(?m)^( +)matchLabels:\n', $labels }
     }
     if ($Headlamp -ne 'headlamp' -and $Part -match '(?m)^  namespace: headlamp$') {
         $Part = $Part -creplace '(?m)^(  name|      serviceAccountName): headlamp$', "`$1: $Headlamp" -creplace '(?m)^( +)matchLabels:\n', $labels
@@ -462,11 +468,51 @@ function Select-Names($All) {
     $ids = @($live | ForEach-Object { Get-Id $_ }); $ours = @($live | Where-Object { Test-Ours $_ } | ForEach-Object { Get-Id $_ })
     $token = Get-Object secret cloudflared-token $TunnelNs
     $taken = ($token -and -not $token.metadata.annotations.'tunnel.risingtidegroup.github.io/tunnel-id') -or $ids -contains "$TunnelNs/cloudflared"
-    if ($ids -contains "$TunnelNs/headlamp-cloudflared" -or ($taken -and $ours -notcontains "$TunnelNs/cloudflared")) { $script:Connector = 'headlamp-cloudflared' }
+    if ($ids -contains "$TunnelNs/headlamp-cloudflared" -or ($taken -and $ours -notcontains "$TunnelNs/cloudflared")) { $script:Connector = 'headlamp-cloudflared'; $script:TokenSecret = 'headlamp-cloudflared-token' }
+    if ($Connector -ne 'cloudflared' -and $ids -notcontains "$TunnelNs/$Connector") {
+        foreach ($d in $live | Where-Object { (Get-Id $_) -eq "$TunnelNs/cloudflared" }) { $script:TheirTunnel = Get-TunnelOf $d }
+    }
     $taken = $ids -contains 'headlamp/headlamp' -or (Get-Object service headlamp headlamp)
     if ($ids -contains 'headlamp/rtg-headlamp' -or ($taken -and $ours -notcontains 'headlamp/headlamp')) { $script:Headlamp = 'rtg-headlamp' }
     $script:HeadlampService = "http://$Headlamp.headlamp.svc.cluster.local:4466"
-    $script:Workloads = "headlamp/$Headlamp", "$TunnelNs/cloudflare-tunnel-manager", "$TunnelNs/$Connector", 'keel/keel'
+    Set-Workloads
+}
+
+function Set-Workloads { $script:Workloads = "headlamp/$Headlamp", "$TunnelNs/cloudflare-tunnel-manager", "$TunnelNs/$Connector", 'keel/keel' }
+
+# The tunnel that a cloudflared runs, read from its tunnel token, or why there is none to read.
+# The token itself is a secret and goes nowhere.
+function Get-TunnelOf($Deployment) {
+    $none = @{ Why = 'it does not run with a tunnel token, so its routes are in a file of its own' }
+    $c = @(Get-ContainerOf $Deployment cloudflared)[0]; if (-not $c) { return @{ Why = 'it does not run cloudflared' } }
+    $set = Get-Environment $c $Deployment.metadata.namespace
+    $token = $set.TUNNEL_TOKEN
+    $words = @(@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
+    if ($words -match '--token[= ]\s*["'']?([^\s"'']+)') {
+        $token = $Matches[1]
+        if ($token -match '^\$[({]?(\w+)[)}]?$') { $token = $set[$Matches[1]] }
+    }
+    if (-not $token) { return $none }
+    try { $t = ConvertFrom-Base64 "$token".Trim() | ConvertFrom-Json } catch { $t = $null }
+    if ("$($t.a)" -notmatch '^\w+$' -or "$($t.t)" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Why = 'its tunnel token cannot be read' } }
+    @{ Account = $t.a; Id = "$($t.t)".ToLower(); Name = $t.t }
+}
+
+# Whether the cluster's tunnel becomes the one that a cloudflared under our name runs already. That
+# Deployment and its token stay as they are, and ours is not installed. Without an API token (no
+# hostname to publish) Cloudflare is not asked; the manager checks once it has one.
+function Get-Adoption($Token, $Account) {
+    if (-not $TheirTunnel -or $TheirTunnel.Why) { return }
+    $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
+    if (($set.TUNNEL_NAME -or $set.TUNNEL_ID) -and $set.TUNNEL_ID -ne $TheirTunnel.Id) { $TheirTunnel.Why = 'the cluster is set to another tunnel'; return }
+    if ($Token) {
+        if ($TheirTunnel.Account -ne $Account) { $TheirTunnel.Why = 'its tunnel is in another Cloudflare account'; return }
+        $t = (Invoke-Api $CloudflareApi $Token GET "/accounts/$Account/cfd_tunnel/$($TheirTunnel.Id)").result
+        if (-not $t -or $t.deleted_at) { $TheirTunnel.Why = 'its tunnel was deleted in Cloudflare'; return }
+        if ($t.config_src -eq 'local') { $TheirTunnel.Why = 'its routes are in a file of its own'; return }
+        $TheirTunnel.Name = $t.name
+    }
+    $script:Adopted = $true; $script:Connector = 'cloudflared'; Set-Workloads
 }
 
 # --- what the cluster already runs --------------------------------------------------------------
@@ -692,12 +738,21 @@ function Install-Stack {
     $keel = $null; if ($oldKeel) { $keel = Get-KeelPlan $oldKeel $all }
 
     $p = Get-Publication $view.clusters[0].name
+    if (-not $p) { Get-Adoption }
     Write-Host "`nThis will install Headlamp, the Cloudflare Tunnel and Keel on $script:Context."
     if ($p) {
         Write-Host "  Account: $($p.AccountName)`n  Tunnel:  $($p.Tunnel)`n  URL:     https://$($p.Name)"
     }
-    foreach ($t in $tunnels) { Write-Host "  Tunnel already here: $(Get-Id $t). It keeps running next to ours." }
-    if ($Connector -ne 'cloudflared') { Write-Host "  The name cloudflared is taken in namespace $TunnelNs, so our tunnel is Deployment $Connector." }
+    foreach ($t in $tunnels) {
+        if ($Adopted -and (Get-Id $t) -eq "$TunnelNs/cloudflared") {
+            Write-Host "  Tunnel already here: $(Get-Id $t). It is adopted: it keeps running as it is, with its routes, and ours is not installed."
+            if ($Tunnel) { Write-Host "  -Tunnel $Tunnel is not used." }
+        } else { Write-Host "  Tunnel already here: $(Get-Id $t). It keeps running next to ours." }
+    }
+    if ($Connector -ne 'cloudflared') {
+        $why = ''; if ($TheirTunnel.Why) { $why = " It is not adopted: $($TheirTunnel.Why)." }
+        Write-Host "  The name cloudflared is taken in namespace $TunnelNs, so our tunnel is Deployment $Connector.$why"
+    }
     if ($Headlamp -ne 'headlamp') { Write-Host "  The name headlamp is taken in namespace headlamp, so ours is $Headlamp." }
     if ($keel) {
         Write-Host "`nIt REPLACES the Keel that runs here: $(@($oldKeel | ForEach-Object { "$(Get-Id $_) ($($_.spec.template.spec.containers[0].image))" }) -join ', ')"
@@ -721,6 +776,10 @@ function Install-Stack {
     }
     $null = Invoke-Kube 'apply', '-f', '-' -InputText $bundle
     $null = Invoke-Kube 'wait', '--for=condition=Established', '--timeout=60s', 'crd/tunnelroutes.tunnel.risingtidegroup.github.io'
+    if ($Adopted -and -not (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data.TUNNEL_ID) {
+        # keep: the manager adds its own routes and leaves the others; one that does not know the word refuses the tunnel.
+        Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $TheirTunnel.Account; TUNNEL_ID = $TheirTunnel.Id; TUNNEL_ADOPT = 'keep' }
+    }
     if (-not (Get-Object secret keel-auth keel).data.BASIC_AUTH_PASSWORD) {
         $bytes = New-Object byte[] 32
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($bytes); $rng.Dispose()
