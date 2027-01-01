@@ -19,6 +19,7 @@ call with the signed-in person's own credentials (bind `cloudflare-tunnel-operat
 | **Config → Save** | Saves the settings and runs a pass at once. | `PATCH` (`POST` only if missing) ConfigMap `cloudflare-tunnel-settings`; manager `POST /api/reconcile` |
 | **Cloudflare Tunnel Rules** | Each rule: `https://host` (open, copy) → `namespace/service:port`, its state (hover for the manager's message), **Edit**, **Remove** (asks first). | `GET/PATCH/DELETE …/tunnelroutes` |
 | **Add Tunnel Rule** | Subdomain (empty = the domain itself, `*` = wildcard), Domain (the allowed zones), Service and Internal Port (picked from the cluster's Services), optional path, HTTPS to the Service. Refuses what the manager would mark Invalid. | `POST …/tunnelroutes` |
+| **Namespace Isolation** | A switch per namespace: on, only its own pods and this tunnel's `cloudflared` reach it. Names any other NetworkPolicy there that still lets traffic in (Cilium's own policy kinds are not checked). `kube-*` and the bundle's namespaces are not listed. Needs cluster-admin. | `GET` namespaces and networkpolicies; `POST/DELETE …/networkpolicies/isolate-namespace` |
 
 ## Files
 

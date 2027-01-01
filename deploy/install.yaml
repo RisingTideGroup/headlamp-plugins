@@ -236,25 +236,12 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: cloudflare-tunnel-manager-namespaces
-rules:
-- apiGroups:
-  - ""
-  resources:
-  - namespaces
-  verbs:
-  - list
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
   name: cloudflare-tunnel-operator
 rules:
 - apiGroups:
   - ""
   resources:
   - services
-  - namespaces
   verbs:
   - list
 ---
@@ -301,19 +288,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: cloudflare-tunnel-manager
-subjects:
-- kind: ServiceAccount
-  name: cloudflare-tunnel-manager
-  namespace: cloudflare-tunnel
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: cloudflare-tunnel-manager-namespaces
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: cloudflare-tunnel-manager-namespaces
 subjects:
 - kind: ServiceAccount
   name: cloudflare-tunnel-manager
@@ -824,20 +798,8 @@ spec:
         - 192.168.0.0/16
         - 100.64.0.0/10
         - 169.254.0.0/16
-  - ports:
-    - port: 4466
-      protocol: TCP
-    to:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: headlamp
-      podSelector:
-        matchLabels:
-          app.kubernetes.io/name: headlamp
   - to:
-    - namespaceSelector:
-        matchLabels:
-          tunnel.risingtidegroup.github.io/exposable: "true"
+    - namespaceSelector: {}
   podSelector:
     matchLabels:
       app.kubernetes.io/name: cloudflared

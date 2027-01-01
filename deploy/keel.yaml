@@ -14,8 +14,8 @@
 #   kubectl -n keel patch secret keel-auth \
 #     -p '{"stringData":{"BASIC_AUTH_USER":"keel","BASIC_AUTH_PASSWORD":"<long random>"}}'
 #
-# Polling needs no inbound access. To take webhooks through the tunnel as well, label the
-# namespace tunnel.risingtidegroup.github.io/exposable=true and add a TunnelRoute to
+# Polling needs no inbound access. To take webhooks through the tunnel as well, add a
+# TunnelRoute to
 # http://keel.keel.svc.cluster.local:9300 with path ^/v1/webhooks/
 apiVersion: v1
 kind: ServiceAccount

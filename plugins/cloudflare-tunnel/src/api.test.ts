@@ -5,6 +5,8 @@ import {
   deleteRule,
   getStatus,
   hostnameOf,
+  isolationPolicy,
+  listIsolation,
   listServices,
   parseServiceUrl,
   Request,
@@ -13,6 +15,7 @@ import {
   saveToken,
   scaleConnector,
   serviceUrl,
+  setIsolation,
   settingsData,
   splitHostname,
   toRoute,
@@ -116,6 +119,7 @@ describe('rules', () => {
       '/api/v1/services': {
         items: [
           { metadata: { namespace: 'z', name: 'b' }, spec: { ports: [{ port: 80, name: 'http' }, { port: 53, protocol: 'UDP' }] } },
+          { metadata: { namespace: 'default', name: 'kubernetes' }, spec: { ports: [{ port: 443 }] } },
           { metadata: { namespace: 'a', name: 'ext' }, spec: { type: 'ExternalName', ports: [{ port: 80 }] } },
           { metadata: { namespace: 'a', name: 'c' }, spec: { ports: [{ port: 4466 }] } },
         ],
@@ -125,27 +129,6 @@ describe('rules', () => {
       { namespace: 'a', name: 'c', ports: [{ name: '', port: 4466 }] },
       { namespace: 'z', name: 'b', ports: [{ name: 'http', port: 80 }] },
     ]);
-  });
-
-  it('lists only Services in namespaces labelled exposable, when namespaces can be listed', async () => {
-    const services = {
-      items: [
-        { metadata: { namespace: 'headlamp', name: 'headlamp' }, spec: { ports: [{ port: 4466 }] } },
-        { metadata: { namespace: 'kube-system', name: 'kube-dns' }, spec: { ports: [{ port: 53, protocol: 'TCP' }] } },
-      ],
-    };
-    const { request, calls } = fake({
-      '/api/v1/services': services,
-      '/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue': { items: [{ metadata: { name: 'headlamp' } }] },
-    });
-    expect((await listServices(request)).map(s => `${s.namespace}/${s.name}`)).toEqual(['headlamp/headlamp']);
-    expect(calls.map(c => c.path)).toContain('/api/v1/namespaces?labelSelector=tunnel.risingtidegroup.github.io%2Fexposable%3Dtrue');
-    // No permission to list namespaces: every Service is offered; the manager still refuses.
-    const denied: Request = async path => {
-      if (path.startsWith('/api/v1/namespaces')) throw Object.assign(new Error('forbidden'), { status: 403 });
-      return services;
-    };
-    expect(await listServices(denied)).toHaveLength(2);
   });
 
   it('maps an object with no status to Pending', () => {
@@ -168,5 +151,57 @@ describe('connector', () => {
     expect(tunnelState({ replicas: 2, ready: 0 })).toBe('Starting');
     expect(tunnelState({ replicas: 2, ready: 1 })).toBe('Degraded');
     expect(tunnelState({ replicas: 2, ready: 2 })).toBe('Running');
+  });
+});
+
+describe('namespace isolation', () => {
+  const policy = (namespace: string, name: string, ingress: unknown[]) => ({ metadata: { namespace, name }, spec: { podSelector: {}, ingress } });
+  const nsPeer = (name: string) => ({ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': name } } });
+  const list = (names: string[], policies: unknown[]) =>
+    listIsolation(
+      fake({
+        '/api/v1/namespaces': { items: names.map(name => ({ metadata: { name } })) },
+        '/apis/networking.k8s.io/v1/networkpolicies': { items: policies },
+      }).request
+    );
+
+  it('turns on by creating one policy, off by deleting only that one', async () => {
+    const { request, calls, body } = fake();
+    await setIsolation(request, 'client-a', true);
+    await setIsolation(request, 'client-a', false);
+    const c = '/apis/networking.k8s.io/v1/namespaces/client-a/networkpolicies';
+    expect(calls.map(x => `${x.init?.method} ${x.path}`)).toEqual([`POST ${c}`, `DELETE ${c}/isolate-namespace`]);
+    expect(body(0)).toEqual(isolationPolicy('client-a'));
+  });
+
+  it('leaves the cluster namespaces and the bundle alone', async () => {
+    const { request, calls } = fake();
+    for (const ns of ['kube-system', 'headlamp', 'cloudflare-tunnel', 'keel', '../x']) await expect(setIsolation(request, ns, true)).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    expect((await list(['kube-system', 'headlamp', 'client-b', 'client-a'], [])).map(n => n.name)).toEqual(['client-a', 'client-b']);
+  });
+
+  it('reports our policy, and only ours, as isolated', async () => {
+    const foreign = policy('b', 'isolate-namespace', []);
+    expect(await list(['a', 'b'], [isolationPolicy('a'), foreign])).toEqual([
+      { name: 'a', isolated: true, openedBy: [] },
+      { name: 'b', isolated: false, openedBy: [] },
+    ]);
+  });
+
+  it('names the policies that still let other traffic in', async () => {
+    const policies = [
+      isolationPolicy('a'),
+      policy('a', 'default-deny', []),
+      policy('a', 'same-ns', [{ from: [{ podSelector: {} }] }]),
+      policy('a', 'tunnel', [{ from: [nsPeer('cloudflare-tunnel')] }]),
+      policy('a', 'self', [{ from: [nsPeer('a')] }]),
+      policy('a', 'everyone', [{}]),
+      policy('a', 'all-namespaces', [{ from: [{ namespaceSelector: {} }] }]),
+      policy('a', 'one-namespace', [{ from: [nsPeer('b')] }]),
+      policy('a', 'addresses', [{ from: [{ ipBlock: { cidr: '10.0.0.0/8' } }] }]),
+      policy('b', 'elsewhere', [{}]),
+    ];
+    expect((await list(['a'], policies))[0].openedBy).toEqual(['everyone', 'all-namespaces', 'one-namespace', 'addresses']);
   });
 });

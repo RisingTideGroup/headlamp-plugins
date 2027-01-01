@@ -17,6 +17,7 @@ import IconButton from '@mui/material/IconButton';
 import Link from '@mui/material/Link';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
+import Switch from '@mui/material/Switch';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
@@ -27,12 +28,12 @@ import {
   createRule,
   DEFAULT_REPLICAS,
   deleteRule,
-  EXPOSABLE_SELECTOR,
   DeploymentState,
   getConnector,
   getStatus,
   hostnameOf,
   listAccounts,
+  listIsolation,
   listRoutes,
   listServices,
   listTunnels,
@@ -40,6 +41,7 @@ import {
   ManagerStatus,
   Named,
   NAMESPACE,
+  NamespaceIsolation,
   parseServiceUrl,
   reconcileNow,
   Request,
@@ -49,6 +51,7 @@ import {
   scaleConnector,
   ServiceRef,
   serviceUrl,
+  setIsolation,
   splitHostname,
   TunnelRoute,
   tunnelState,
@@ -62,9 +65,9 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function stateLabel(state: string, title?: string) {
   const status =
-    state === 'Ready' || state === 'Running'
+    state === 'Ready' || state === 'Running' || state === 'Isolated'
       ? 'success'
-      : state === 'Pending' || state === 'Starting' || state === 'Degraded'
+      : state === 'Pending' || state === 'Starting' || state === 'Degraded' || state === 'Partly open'
       ? 'warning'
       : state === 'Stopped'
       ? ''
@@ -440,11 +443,7 @@ function RuleDialog(props: {
             size="small"
             value={svc ? form.service : ''}
             disabled={!services}
-            helperText={
-              services
-                ? `The cluster Service traffic goes to. Only namespaces labelled ${EXPOSABLE_SELECTOR} can be published.`
-                : 'Loading Services…'
-            }
+            helperText={services ? 'The cluster Service traffic goes to, in any namespace.' : 'Loading Services…'}
             onChange={e => {
               const next = services?.find(s => `${s.namespace}/${s.name}` === e.target.value);
               setForm({ ...form, service: e.target.value, port: next?.ports.length === 1 ? String(next.ports[0].port) : '' });
@@ -637,6 +636,81 @@ function RulesCard(props: { routes: TunnelRoute[] | null; status: ManagerStatus;
   );
 }
 
+// --- Namespace isolation -----------------------------------------------------------------------
+
+function IsolationCard() {
+  const [rows, setRows] = useState<NamespaceIsolation[] | null>(null);
+  const [denied, setDenied] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(
+    () =>
+      listIsolation(request).then(
+        list => (setRows(list), setDenied(null)),
+        e => setDenied(`Namespaces and their network policies could not be listed (${message(e)}). This needs cluster-admin.`)
+      ),
+    []
+  );
+  useEffect(() => void load(), [load]);
+
+  async function toggle(n: NamespaceIsolation) {
+    const question = n.isolated
+      ? `Stop isolating ${n.name}? Pods in every other namespace can reach it again, unless another policy there blocks them.`
+      : `Isolate ${n.name}? Only its own pods and this tunnel will reach it. Everything else is blocked: other namespaces, ` +
+        `load balancers, ingress controllers, and any other tunnel. Move hostnames that use those to this tunnel first.`;
+    if (!window.confirm(question)) return;
+    setBusy(n.name);
+    setError(null);
+    try {
+      await setIsolation(request, n.name, !n.isolated);
+    } catch (e) {
+      setError(`${n.name}: ${message(e)}`);
+    }
+    await load();
+    setBusy(null);
+  }
+
+  return (
+    <SectionBox title="Namespace Isolation">
+      <Stack spacing={1}>
+        <Typography variant="body2" color="text.secondary">
+          An isolated namespace takes traffic only from its own pods and from this tunnel. Its outgoing traffic is not
+          limited. Leave it off for namespaces that serve the whole cluster (ingress controllers, cert-manager, monitoring).
+        </Typography>
+        {denied && <Alert severity="info">{denied}</Alert>}
+        {!rows && !denied && <Loader title="Loading namespaces" />}
+        {rows?.map(n => (
+          <Stack key={n.name} direction="row" spacing={1} alignItems="center">
+            <Switch
+              checked={n.isolated}
+              disabled={busy !== null}
+              onChange={() => void toggle(n)}
+              inputProps={{ 'aria-label': `Isolate ${n.name}` }}
+            />
+            <Typography sx={{ minWidth: 220 }}>{n.name}</Typography>
+            {n.isolated && n.openedBy.length === 0 && stateLabel('Isolated')}
+            {n.isolated && n.openedBy.length > 0 && (
+              <>
+                {stateLabel('Partly open')}
+                <Typography variant="body2" color="text.secondary">
+                  also let in by its own network policy: {n.openedBy.join(', ')}
+                </Typography>
+              </>
+            )}
+          </Stack>
+        ))}
+        {rows?.length === 0 && <Typography color="text.secondary">No app namespaces yet.</Typography>}
+        {error && (
+          <Alert severity="error" onClose={() => setError(null)}>
+            {error}
+          </Alert>
+        )}
+      </Stack>
+    </SectionBox>
+  );
+}
+
 // --- the page --------------------------------------------------------------------------------
 
 function TunnelPage() {
@@ -674,6 +748,7 @@ function TunnelPage() {
       <TunnelCard status={status} connector={connector} onChanged={refresh} />
       {status && <ConfigCard key={`${status.settings.accountId}/${status.settings.tunnelId}/${status.settings.tunnelName}`} status={status} onSaved={refresh} />}
       {status && <RulesCard routes={routes} status={status} onChanged={refresh} />}
+      <IsolationCard />
     </>
   );
 }

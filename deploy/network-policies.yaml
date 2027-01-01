@@ -1,17 +1,16 @@
 # Default-deny in every namespace, then one allow per edge. "The internet" means 0.0.0.0/0
 # MINUS every private range, so it never reaches another pod, the nodes or cloud metadata.
 #
-#   cloudflared               -> internet (Cloudflare edge), headlamp:4466, any pod in a
-#                                namespace labelled tunnel.risingtidegroup.github.io/exposable=true
+#   cloudflared               -> internet (Cloudflare edge), any pod in any namespace
 #   cloudflare-tunnel-manager -> internet :443 (Cloudflare API; cloudflare-tunnel-manager.yaml),
 #                                the API server (apiserver-egress.yaml)
 #   headlamp                  <- cloudflared; -> the API server (apiserver-egress.yaml)
-#   keel                      <- cloudflared (only useful once keel is labelled exposable);
+#   keel                      <- cloudflared (only useful once a TunnelRoute points at it);
 #                                -> internet :443 (registries), the API server (apiserver-egress.yaml)
 #   everyone                  -> kube-dns :53
-# Publishing another namespace: label it exposable. cloudflared may then reach it, and the
-# manager accepts routes into it. If that namespace has its own default-deny, it also needs an
-# ingress allow from cloudflared (like ingress-from-cloudflared below).
+# Other namespaces: Headlamp -> Cloudflare Tunnel -> Namespace Isolation closes one to every
+# other namespace except cloudflared. One with its own default-deny needs an ingress allow from
+# cloudflared (like ingress-from-cloudflared below) before it can be published.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: default-deny, namespace: cloudflare-tunnel }
@@ -42,12 +41,9 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+    # Pods only: this does not admit the API server or the nodes.
     - to:
-        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: headlamp } }
-          podSelector: { matchLabels: { app.kubernetes.io/name: headlamp } }
-      ports: [{ protocol: TCP, port: 4466 }]
-    - to:
-        - namespaceSelector: { matchLabels: { tunnel.risingtidegroup.github.io/exposable: "true" } }
+        - namespaceSelector: {}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

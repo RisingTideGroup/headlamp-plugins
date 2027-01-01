@@ -40,12 +40,14 @@ policies and the Cilium API-server egress.
    Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
    Route Headlamp itself first (`headlamp / headlamp`, port `4466`). To put a
    login in front of it, add a Cloudflare Access application for that hostname.
-   Only namespaces labelled `tunnel.risingtidegroup.github.io/exposable=true` can be published
-   (the bundle labels `headlamp`). To publish another one, an admin runs once:
-   `kubectl label namespace <ns> tunnel.risingtidegroup.github.io/exposable=true`. That also lets
-   `cloudflared` reach it; if the namespace has its own default-deny NetworkPolicy, add an
-   ingress allow from `cloudflared` there too. A rule into an unlabelled namespace shows Invalid.
-5. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` (2 / 0).
+   A rule can publish a Service in any namespace (except the Kubernetes API server's), so give rule access only to people who may
+   publish anything in the cluster. If a namespace has its own default-deny NetworkPolicy, it
+   needs an ingress allow from `cloudflared` (isolating it in the next step adds one).
+5. **Namespace Isolation**: switch it on per namespace to block traffic from every other
+   namespace while the tunnel still gets in. It is one NetworkPolicy, `isolate-namespace`, in
+   that namespace; outgoing traffic is not limited. Load balancers, ingress controllers and any
+   other tunnel's `cloudflared` are blocked too, so move their hostnames to this tunnel first.
+6. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` (2 / 0).
 
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
 `CreateContainerConfigError` and start by themselves once it exists.
@@ -91,8 +93,8 @@ Every action is a Kubernetes API call with the signed-in person's own credential
 `cluster-admin` has all of it; for anyone else bind both `cloudflare-tunnel-operator` roles:
 the Role in `cloudflare-tunnel` (TunnelRoutes; the manager's service proxy; the settings
 ConfigMap and token Secret by name, patch only; `cloudflared`'s scale) and the ClusterRole
-(listing Services and namespaces, for the Service picker). Neither can create Secrets or
-ConfigMaps anywhere.
+(listing Services, for the Service picker). Neither can create Secrets or ConfigMaps anywhere.
+Namespace Isolation needs cluster-admin.
 
 ```bash
 kubectl -n cloudflare-tunnel create rolebinding cloudflare-tunnel-operator-<who> --role cloudflare-tunnel-operator --user <who>
@@ -108,6 +110,34 @@ cloudflare-tunnel-operator` lists them).
 The Headlamp tag moves with every build of this repo and the pod pulls `Always`:
 `kubectl -n headlamp rollout restart deploy/headlamp` picks up a new build. The manager's
 `main` tag works the same way (`kubectl -n cloudflare-tunnel rollout restart deploy/cloudflare-tunnel-manager`).
+
+From a bundle that required the `exposable` label, without kubectl, in Headlamp:
+
+1. **Create / Apply**: replace everything in the editor with this and apply it.
+
+   ```yaml
+   apiVersion: networking.k8s.io/v1
+   kind: NetworkPolicy
+   metadata:
+     name: cloudflared-egress
+     namespace: cloudflare-tunnel
+   spec:
+     podSelector:
+       matchLabels:
+         app.kubernetes.io/name: cloudflared
+     policyTypes: [Egress]
+     egress:
+       - to:
+           - ipBlock:
+               cidr: 0.0.0.0/0
+               except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+       - to:
+           - namespaceSelector: {}
+   ```
+2. Restart Deployment `cloudflare-tunnel-manager` (namespace `cloudflare-tunnel`), then `headlamp`.
+
+Headlamp's own hostname keeps working in either order: both the old and the new policy let
+`cloudflared` reach it. Leave the `exposable` label on `headlamp` until the manager has restarted.
 
 ## Editing
 

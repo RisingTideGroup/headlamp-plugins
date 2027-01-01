@@ -3,8 +3,8 @@
 // signed-in person's own token and RBAC.
 //
 //   - Kubernetes objects: TunnelRoutes, the settings ConfigMap, the API-token Secret (written,
-//     never read: the browser never holds a saved token), cloudflared's scale, Services and the
-//     namespaces labelled exposable (the only ones a rule may target).
+//     never read: the browser never holds a saved token), cloudflared's scale, Services, and
+//     the NetworkPolicy that isolates a namespace.
 //   - The manager's API (accounts, tunnels, zones, status), through the API server's service
 //     proxy, because api.cloudflare.com does not answer browsers; the manager calls it with the
 //     saved token.
@@ -12,9 +12,7 @@
 // Route validation is the manager's own (backends/cloudflare-tunnel-manager/src/rules.ts,
 // imported, not copied), so the form refuses exactly what the manager would mark Invalid.
 
-import { EXPOSABLE_SELECTOR, validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
-
-export { EXPOSABLE_SELECTOR };
+import { validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
 
 export const GROUP = 'tunnel.risingtidegroup.github.io';
 export const VERSION = 'v1alpha1';
@@ -177,25 +175,12 @@ export interface ServiceRef {
   ports: { name: string; port: number }[];
 }
 
-/**
- * The namespaces routes may target (labelled exposable), or null if this account may not list
- * namespaces; the manager still marks a route into any other namespace Invalid.
- */
-export async function listExposableNamespaces(r: Request): Promise<string[] | null> {
-  try {
-    const list = await r(`/api/v1/namespaces?labelSelector=${encodeURIComponent(EXPOSABLE_SELECTOR)}`);
-    return Array.isArray(list?.items) ? (list.items as any[]).map(n => n.metadata.name) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Services a rule can target: only those in exposable namespaces when those can be listed. */
+/** Services a rule can target, in every namespace; not the API server's own (rules.ts refuses it). */
 export async function listServices(r: Request): Promise<ServiceRef[]> {
-  const [list, exposable] = await Promise.all([r('/api/v1/services'), listExposableNamespaces(r)]);
+  const list = await r('/api/v1/services');
   return ((list?.items ?? []) as any[])
     .filter(s => s?.spec?.type !== 'ExternalName' && (s?.spec?.ports ?? []).length > 0)
-    .filter(s => !exposable || exposable.includes(s.metadata.namespace))
+    .filter(s => !(s.metadata.namespace === 'default' && s.metadata.name === 'kubernetes'))
     .map(s => ({
       namespace: s.metadata.namespace,
       name: s.metadata.name,
@@ -322,4 +307,88 @@ export async function updateRule(r: Request, name: string, rule: RuleInput, zone
 export async function deleteRule(r: Request, name: string): Promise<void> {
   if (!NAME_RE.test(name)) throw new Error('bad rule name');
   await r(`${routesPath}/${name}`, { method: 'DELETE' });
+}
+
+// --- namespace isolation (one NetworkPolicy per namespace) ------------------------------------
+
+export const ISOLATION_POLICY = 'isolate-namespace';
+const MANAGED_BY = 'app.kubernetes.io/managed-by';
+const PLUGIN = 'headlamp-cloudflare-tunnel';
+const NS_NAME = 'kubernetes.io/metadata.name';
+
+/** Not offered: the cluster's own namespaces, and the bundle's (deploy/network-policies.yaml closes those). */
+const NOT_OFFERED = ['kube-system', 'kube-public', 'kube-node-lease', NAMESPACE, 'headlamp', 'keel'];
+
+export interface NamespaceIsolation {
+  name: string;
+  /** Our policy is there. */
+  isolated: boolean;
+  /** Policies that let in traffic from outside the namespace anyway (policies only ever add). */
+  openedBy: string[];
+}
+
+/** Ingress only: from the namespace itself and from our cloudflared. Outgoing traffic is not limited. */
+export function isolationPolicy(namespace: string) {
+  return {
+    apiVersion: 'networking.k8s.io/v1',
+    kind: 'NetworkPolicy',
+    metadata: { name: ISOLATION_POLICY, namespace, labels: { [MANAGED_BY]: PLUGIN } },
+    spec: {
+      podSelector: {},
+      policyTypes: ['Ingress'],
+      ingress: [
+        {
+          from: [
+            { podSelector: {} },
+            {
+              namespaceSelector: { matchLabels: { [NS_NAME]: NAMESPACE } },
+              podSelector: { matchLabels: { 'app.kubernetes.io/name': CONNECTOR } },
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+const isOurs = (p: any) => p?.metadata?.name === ISOLATION_POLICY && p?.metadata?.labels?.[MANAGED_BY] === PLUGIN;
+
+/** Does this policy let in anything besides the namespace's own pods and the cloudflare-tunnel namespace? */
+function admitsOthers(p: any): boolean {
+  const own = p.metadata.namespace;
+  return ((p?.spec?.ingress ?? []) as any[]).some(rule => {
+    const from = (rule?.from ?? []) as any[];
+    if (from.length === 0) return true; // no "from" = everyone
+    return from.some(peer => {
+      if (peer.ipBlock) return true;
+      if (!peer.namespaceSelector) return false; // pods of the same namespace
+      const { matchLabels = {}, matchExpressions = [] } = peer.namespaceSelector;
+      const only = matchLabels[NS_NAME];
+      return !(matchExpressions.length === 0 && (only === own || only === NAMESPACE));
+    });
+  });
+}
+
+export async function listIsolation(r: Request): Promise<NamespaceIsolation[]> {
+  const [namespaces, policies] = await Promise.all([r('/api/v1/namespaces'), r('/apis/networking.k8s.io/v1/networkpolicies')]);
+  const all = (policies?.items ?? []) as any[];
+  return ((namespaces?.items ?? []) as any[])
+    .map(n => n.metadata.name as string)
+    .filter(name => !NOT_OFFERED.includes(name))
+    .sort((a, b) => a.localeCompare(b))
+    .map(name => {
+      const here = all.filter(p => p.metadata.namespace === name);
+      return {
+        name,
+        isolated: here.some(isOurs),
+        openedBy: here.filter(admitsOthers).map(p => p.metadata.name as string),
+      };
+    });
+}
+
+export async function setIsolation(r: Request, namespace: string, on: boolean): Promise<void> {
+  if (!NAME_RE.test(namespace) || NOT_OFFERED.includes(namespace)) throw new Error(`${namespace} cannot be changed here`);
+  const collection = `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
+  if (on) await r(collection, json('POST', isolationPolicy(namespace)));
+  else await r(`${collection}/${ISOLATION_POLICY}`, { method: 'DELETE' });
 }
