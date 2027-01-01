@@ -15,7 +15,7 @@
 # run none of this repo's code.
 #
 # Headlamp's Dockerfile copies its build context's .plugins/ into /headlamp/plugins; the
-# built plugins are dropped there before the image build.
+# built plugins are dropped there before the image build, each in <name>-<hash of its files>.
 name: Build
 
 on:
@@ -346,8 +346,13 @@ jobs:
           path: built
       - name: Drop the plugins into Headlamp's .plugins/
         run: |
-          mkdir -p headlamp/.plugins
-          cp -R built/. headlamp/.plugins/
+          # A plugin's URL has its folder's name, and Headlamp sends no cache headers for it in a cluster.
+          # Cloudflare and browsers then keep main.js for hours. With the hash, a changed plugin has a new URL.
+          for dir in built/*/; do
+            hash=$(cat "$dir/main.js" "$dir/package.json" | sha256sum | cut -c1-12)
+            mkdir -p headlamp/.plugins
+            cp -R "$dir" "headlamp/.plugins/$(basename "$dir")-$hash"
+          done
           find headlamp/.plugins -type f
       - name: Names and tags
         env:
@@ -403,10 +408,10 @@ jobs:
           curl -fsS -o /dev/null http://127.0.0.1:4466/ || { echo "::error::frontend not served"; exit 1; }
           echo "/plugins:"; jq . plugins.json
           for p in $(echo "$PLUGINS" | jq -r '.[]'); do
-            jq -e --arg d "$p" 'any(.[]; .name == $d or (.path | endswith("/" + $d)))' plugins.json >/dev/null \
+            path=$(jq -er --arg d "$p" '[.[] | .path | select(test("/" + $d + "-[0-9a-f]{12}$"))] | if length == 1 then .[0] else error("not there once") end' plugins.json) \
               || { docker logs headlamp; echo "::error::plugin $p not served by Headlamp"; exit 1; }
-            curl -fsS -o /dev/null "http://127.0.0.1:4466/plugins/$p/main.js" \
-              || { echo "::error::plugins/$p/main.js not served"; exit 1; }
+            curl -fsS "http://127.0.0.1:4466/$path/main.js" | cmp - "built/$p/main.js" \
+              || { echo "::error::$path/main.js is not the plugin built here"; exit 1; }
           done
           docker rm -f headlamp
 

@@ -39,7 +39,7 @@ serve every plugin, and Trivy-scans both images (MEDIUM or higher fails). Only p
 
 | Image | Contents | Tags |
 |---|---|---|
-| `ghcr.io/risingtidegroup/headlamp` | Headlamp from [`headlamp.env`](headlamp.env) with every plugin here baked into `/headlamp/plugins` | `<HEADLAMP_TAG>` (moves), `<HEADLAMP_TAG>-<headlamp sha7>-<this repo sha7>` (pinned) |
+| `ghcr.io/risingtidegroup/headlamp` | Headlamp from [`headlamp.env`](headlamp.env) with every plugin here baked into `/headlamp/plugins`, in `<name>-<hash of its files>` so that no cache keeps an old one | `<HEADLAMP_TAG>` (moves), `<HEADLAMP_TAG>-<headlamp sha7>-<this repo sha7>` (pinned) |
 | `ghcr.io/risingtidegroup/headlamp-plugins` | Every plugin under `/plugins/<name>/`, for an initContainer in any other Headlamp | `main`, `sha-<sha>` |
 | `ghcr.io/risingtidegroup/<backend>` | Each backend under `backends/` (tested, start-checked, Trivy-scanned) | `main`, `sha-<sha>` |
 
