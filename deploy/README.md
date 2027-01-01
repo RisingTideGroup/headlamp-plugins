@@ -89,7 +89,7 @@ the Role in `cloudflare-tunnel` (TunnelRoutes; the manager's service proxy; the 
 ConfigMap and token Secret by name, patch only; `cloudflared`'s scale) and the ClusterRole
 (listing Services, for the Service picker). Neither can create Secrets or
 ConfigMaps anywhere. Starting a second `cloudflared`, seeing those in other namespaces, and network
-isolation need `cluster-admin`.
+policies need `cluster-admin`.
 
 ```bash
 kubectl -n cloudflare-tunnel create rolebinding cloudflare-tunnel-operator-<who> --role cloudflare-tunnel-operator --user <who>

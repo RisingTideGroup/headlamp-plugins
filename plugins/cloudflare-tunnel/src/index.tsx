@@ -1,9 +1,10 @@
 // Cloudflare Tunnel page for Headlamp: every published hostname with its tunnel, the tunnels
-// themselves and who serves them, and what Cloudflare has that the cluster does not.
+// themselves and who serves them, and what Cloudflare has that the cluster does not. The network
+// policies have a tab of their own (policies.tsx).
 // All calls go through Headlamp's API proxy with the signed-in person's own token; see api.ts.
 
-import { ApiProxy, registerRoute, registerSidebarEntry } from '@kinvolk/headlamp-plugin/lib';
-import { Loader, SectionBox, StatusLabel } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
+import { registerRoute, registerSidebarEntry } from '@kinvolk/headlamp-plugin/lib';
+import { Loader, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -17,21 +18,20 @@ import Link from '@mui/material/Link';
 import ListSubheader from '@mui/material/ListSubheader';
 import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
-import Switch from '@mui/material/Switch';
+import Tab from '@mui/material/Tab';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
+import Tabs from '@mui/material/Tabs';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { ReactNode, useCallback, useEffect, useState } from 'react';
 import {
-  blockedFrom,
   CfTunnel,
   checkRule,
-  Cluster,
   Connector,
   connectorState,
   createRule,
@@ -46,11 +46,9 @@ import {
   importRule,
   importTunnel,
   IngressRule,
-  Isolation,
   keyOf,
   listAccounts,
   listConnectors,
-  listIsolation,
   listRoutes,
   listServices,
   listTunnels,
@@ -59,94 +57,27 @@ import {
   moveHostname,
   Named,
   NAMESPACE,
-  NamespaceIsolation,
-  networkNote,
   OLD_MANAGER,
   parseServiceUrl,
-  readCluster,
   reconcileNow,
-  Request,
   RuleInput,
   saveSettings,
   saveToken,
   scaleConnector,
   ServiceRef,
   serviceUrl,
-  setIsolation,
-  setStackIsolation,
   splitHostname,
-  StackIsolation,
   startHere,
-  throughTunnel,
   toRule,
-  tunnelNamespaces,
   TunnelResult,
   TunnelRoute,
   TunnelRoutes,
   updateRule,
 } from './api';
+import { Cluster, networkNote, readCluster } from './network';
+import { PoliciesTab } from './policies';
+import { at, cap, Data, message, nameOf, REFRESH_MS, request, shortNamesIn, stateLabel, tunnelOf, useAction } from './ui';
 
-const request: Request = (path, init) => ApiProxy.request(path, init ?? {});
-const REFRESH_MS = 5000;
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const at = (c: { namespace: string; name: string }) => `${c.namespace}/${c.name}`;
-const cap = (x: string) => x[0].toUpperCase() + x.slice(1);
-
-/** Everything the page shows, read together every few seconds. */
-interface Data {
-  status: ManagerStatus;
-  /** What the manager said about each tunnel; the first is the default. */
-  tunnels: TunnelResult[];
-  routes: TunnelRoute[];
-  /** null: they could not be listed. */
-  connectors: Connector[] | null;
-  cluster: Cluster | null;
-  refresh: () => Promise<void>;
-}
-/** The id of the tunnel a route goes through. */
-const tunnelOf = (d: Data, r: { tunnel: string }) => r.tunnel || d.tunnels[0]?.id || '';
-const nameOf = (d: Data, id: string) => d.tunnels.find(t => t.id === id)?.name || id || 'no tunnel';
-
-/** Runs what a button does: one at a time, with its question before and its error after. */
-function useAction(refresh: () => Promise<void>) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function act(what: () => Promise<unknown>, question?: string): Promise<boolean> {
-    if (question && !window.confirm(question)) return false;
-    setBusy(true);
-    setError(null);
-    const failed = await what().then(
-      () => null,
-      e => message(e)
-    );
-    setError(failed);
-    await refresh();
-    setBusy(false);
-    return !failed;
-  }
-  const alert = error && (
-    <Alert severity="error" onClose={() => setError(null)}>
-      {error}
-    </Alert>
-  );
-  return { busy, act, alert };
-}
-
-function stateLabel(state: string, title?: string) {
-  const status =
-    ['Ready', 'Running', 'Isolated', 'Connected'].includes(state)
-      ? 'success'
-      : ['Pending', 'Waiting', 'Starting', 'Degraded', 'Partly open', 'Likely blocked', 'Unknown'].includes(state) || / Cloudflare$| elsewhere$/.test(state)
-      ? 'warning'
-      : ['Stopped', 'Already here'].includes(state)
-      ? ''
-      : 'error';
-  return (
-    <StatusLabel status={status} title={title}>
-      {state}
-    </StatusLabel>
-  );
-}
 
 // --- the tunnels, and who serves them -----------------------------------------------------------
 
@@ -790,12 +721,6 @@ function HostnamesCard({ d }: { d: Data }) {
 const ruleText = (r: IngressRule) =>
   `${r.hostname ?? 'Everything else'}${r.path ? ` ${r.path}` : ''} → ${r.service}${r.originRequest && Object.keys(r.originRequest).length ? ` (${Object.keys(r.originRequest).join(', ')})` : ''}`;
 
-/** The namespace that short Service names belong to, if there is only one answer. */
-const shortNamesIn = (connectors: Connector[], tunnelId: string): string => {
-  const all = [...new Set(connectors.filter(c => c.tunnelId === tunnelId && !c.ours).map(c => c.namespace))];
-  return all.length === 1 ? all[0] : '';
-};
-
 function DifferencesCard({ d }: { d: Data }) {
   const { busy, act, alert } = useAction(d.refresh);
   const some = d.tunnels.filter(t => t.differences.length || t.elsewhere.length);
@@ -927,14 +852,13 @@ function CompareDialog({ d, first, onClose }: { d: Data; first: string; onClose:
   const local = (list ?? []).filter(t => runs(t.id).length);
   const rest = (list ?? []).filter(t => !runs(t.id).length);
   const shortIn = namespace || shortNamesIn(connectors, tunnelId);
-  const from = [...new Set(runs(tunnelId).map(c => c.namespace))];
   const rows = (tunnel?.rules ?? [])
     .filter(r => r.hostname || r.path || r.service !== 'http_status:404')
     .map(rule => {
       const key = keyOf(rule);
       const here = d.routes.find(r => keyOf(r) === key) ?? d.routes.find(r => r.hostname === rule.hostname?.toLowerCase() && tunnelOf(d, r) !== tunnelId);
       const as = cluster && !here ? toRule(rule, cluster, shortIn, zones) : null;
-      const blocked = as?.rule && cluster ? blockedFrom(as.rule.service, from, cluster) : [];
+      const blocked = as?.rule ? networkNote(as.rule.service, tunnelId, connectors, cluster) : '';
       return { rule, key, here, as: as?.rule, problem: as?.problem, blocked };
     });
   const chosen = rows.filter(r => r.as && !skipped.includes(r.key));
@@ -1012,9 +936,9 @@ function CompareDialog({ d, first, onClose }: { d: Data; first: string; onClose:
                         ? `Stays in Cloudflare only: ${r.problem}`
                         : `Becomes ${r.as?.service}`}
                     </Typography>
-                    {r.blocked.length > 0 && (
+                    {r.blocked && (
                       <Typography variant="body2" color="warning.main">
-                        A network policy seems to block the cloudflared in {r.blocked.map(b => b.from).join(' and ')}, which serves this tunnel. It can be imported all the same.
+                        {r.blocked} It can be imported all the same.
                       </Typography>
                     )}
                   </Box>
@@ -1043,175 +967,11 @@ function CompareDialog({ d, first, onClose }: { d: Data; first: string; onClose:
   );
 }
 
-// --- Network isolation -------------------------------------------------------------------------
-
-function IsolationCard({ d }: { d: Data }) {
-  const [shown, setShown] = useState(false);
-  const from = tunnelNamespaces(d.connectors ?? []).join(',');
-  // Not knowing where a cloudflared runs, a policy written now could shut it out.
-  const blind = d.connectors === null;
-  const [state, setState] = useState<Isolation | null>(null);
-  const [denied, setDenied] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const viaTunnel = throughTunnel(window.location.hostname, d.routes);
-
-  const load = useCallback(
-    () =>
-      listIsolation(request, from.split(',')).then(
-        s => (setState(s), setDenied(null)),
-        e => setDenied(`Namespaces and their network policies could not be listed (${message(e)}). This needs cluster-admin.`)
-      ),
-    [from]
-  );
-  useEffect(() => void load(), [load]);
-  const places = from.split(',').join(' and ');
-
-  async function run(name: string, question: string, change: () => Promise<void>) {
-    if (!window.confirm(question)) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await change();
-    } catch (e) {
-      setError(`${name}: ${message(e)}`);
-    }
-    await load();
-    setBusy(false);
-  }
-
-  const open = shown || !!state?.stack.some(s => s.old.length || s.missing.length) || !!state?.apps.some(n => n.missing.length);
-  /** A cloudflared started in another namespace after this was switched on. */
-  const letIn = (name: string, missing: string[], update: () => Promise<void>) =>
-    missing.length > 0 && (
-      <>
-        {stateLabel('Blocks a tunnel')}
-        <Button size="small" disabled={busy || blind} onClick={() => void run(name, `Let the tunnels in ${missing.join(' and ')} connect to ${name} too?`, update)}>
-          Let {missing.join(' and ')} in
-        </Button>
-      </>
-    );
-
-  function toggleStack(s: StackIsolation, on: boolean) {
-    const names = s.old.map(o => o.name).join(', ');
-    const question = !on
-      ? `Turn isolation off for ${s.title}? Any pod in the cluster can connect to it.${names ? ` This deletes the network policies the installer put in ${s.namespace}: ${names}.` : ''}`
-      : `Turn isolation on for ${s.title}? ${s.allows}${names ? ` This replaces the older policies in ${s.namespace}: ${names}.` : ''}`;
-    void run(s.title, question, () => setStackIsolation(request, s, on, from.split(',')));
-  }
-
-  function toggleApp(n: NamespaceIsolation) {
-    const question = n.isolated
-      ? `Turn isolation off for ${n.name}? Pods in every other namespace can connect to it again, unless another policy there blocks them.`
-      : `Turn isolation on for ${n.name}? Only its own pods and the tunnels (namespace ${places}) can connect to it. Everything else is ` +
-        `blocked: other namespaces, load balancers and ingress controllers.` +
-        (viaTunnel ? '' : ` You did not open this page through a tunnel: if ${n.name} carries your connection, you lose access.`);
-    void run(n.name, question, () => setIsolation(request, n.name, !n.isolated, from.split(',')));
-  }
-
-  return (
-    <SectionBox title="Network isolation (optional)">
-      <Stack spacing={1}>
-        <Typography variant="body2">
-          Nothing else on this page needs it: adding, importing and moving hostnames works the same with it on or off. Normally any
-          pod in the cluster can connect to any other. Turn it on for a namespace, and only its own pods and the tunnels can connect
-          to it.
-        </Typography>
-        {!open && (
-          <Box>
-            <Button size="small" onClick={() => setShown(true)}>
-              Show namespaces
-            </Button>
-          </Box>
-        )}
-        {open && blind && (
-          <Alert severity="warning">
-            Which namespaces run a cloudflared could not be read. Isolation can only be turned off until it can: turned on now, it could block a tunnel.
-          </Alert>
-        )}
-        {open && denied && <Alert severity="info">{denied}</Alert>}
-        {open && !state && !denied && <Loader title="Loading namespaces" />}
-        {open && state && (
-          <>
-            <Typography variant="subtitle2">App namespaces</Typography>
-            <Typography variant="body2" color="text.secondary">
-              The tunnels are let in from {places}. What a namespace connects to is not limited. Leave it off for namespaces
-              that serve the whole cluster (ingress controllers, cert-manager, monitoring).
-            </Typography>
-            {state.apps.map(n => (
-              <Stack key={n.name} direction="row" spacing={1} alignItems="center">
-                <Switch
-                  checked={n.isolated}
-                  disabled={busy || (blind && !n.isolated)}
-                  onChange={() => toggleApp(n)}
-                  inputProps={{ 'aria-label': `Isolate ${n.name}` }}
-                />
-                <Typography sx={{ minWidth: 220 }}>{n.name}</Typography>
-                {n.isolated && stateLabel(n.openedBy.length ? 'Partly open' : 'Isolated')}
-                {n.isolated && n.openedBy.length > 0 && (
-                  <Typography variant="body2" color="text.secondary">
-                    others get in through its own network policy: {n.openedBy.join(', ')}
-                  </Typography>
-                )}
-                {letIn(n.name, n.missing, () => setIsolation(request, n.name, true, from.split(',')))}
-              </Stack>
-            ))}
-            {state.apps.length === 0 && <Typography color="text.secondary">No app namespaces yet.</Typography>}
-
-            <Typography variant="subtitle2" sx={{ pt: 2 }}>
-              This stack
-            </Typography>
-            {!state.cilium && (
-              <Alert severity="info">These need a cluster that runs Cilium, as DigitalOcean&apos;s do.</Alert>
-            )}
-            {state.stack.map(s => {
-              const risky = s.id === 'headlamp' && !s.on && !viaTunnel;
-              return (
-                <Stack key={s.id} direction="row" spacing={1} alignItems="center">
-                  <Switch
-                    checked={s.on}
-                    disabled={busy || risky || (!s.on && (blind || !state.cilium))}
-                    onChange={() => toggleStack(s, !s.on)}
-                    inputProps={{ 'aria-label': `Isolate ${s.title}` }}
-                  />
-                  <Typography sx={{ minWidth: 220 }}>{s.title}</Typography>
-                  {s.on && stateLabel('Isolated')}
-                  {letIn(s.title, s.missing, () => setStackIsolation(request, s, true, from.split(',')))}
-                  <Typography variant="body2" color="text.secondary">
-                    {risky
-                      ? 'Open Headlamp through a hostname on this page first; otherwise this would cut you off.'
-                      : s.old.length > 0
-                      ? s.id === 'tunnel'
-                        ? 'Set by an older install: it blocks hostnames of most app namespaces.'
-                        : 'Set by an older install.'
-                      : s.on
-                      ? s.allows
-                      : `When on: ${s.allows}`}
-                  </Typography>
-                  {s.old.length > 0 && (
-                    <Button size="small" disabled={busy || blind || !state.cilium} onClick={() => toggleStack(s, true)}>
-                      Update
-                    </Button>
-                  )}
-                </Stack>
-              );
-            })}
-          </>
-        )}
-        {error && (
-          <Alert severity="error" onClose={() => setError(null)}>
-            {error}
-          </Alert>
-        )}
-      </Stack>
-    </SectionBox>
-  );
-}
-
 // --- the page --------------------------------------------------------------------------------
 
 function TunnelPage() {
-  const [data, setData] = useState<Omit<Data, 'cluster' | 'refresh'> | null>(null);
+  const [data, setData] = useState<Omit<Data, 'cluster' | 'refresh' | 'refreshCluster'> | null>(null);
+  const [tab, setTab] = useState('tunnels');
   const [cluster, setCluster] = useState<Cluster | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   /** The tunnel to compare first; '' to choose one. */
@@ -1244,7 +1004,7 @@ function TunnelPage() {
   }, [refresh, refreshCluster]);
 
   if (!data && !problem) return <Loader title="Loading the Cloudflare Tunnel" />;
-  const d: Data | null = data && { ...data, cluster, refresh };
+  const d: Data | null = data && { ...data, cluster, refresh, refreshCluster };
   const pass = d?.status.lastPass;
   return (
     <>
@@ -1260,16 +1020,24 @@ function TunnelPage() {
       ) : (
         d && (
           <>
+            <Tabs value={tab} onChange={(_, t) => setTab(t)} sx={{ mb: 1 }}>
+              <Tab value="tunnels" label="Tunnels" />
+              <Tab value="policies" label="Network policies" />
+            </Tabs>
             {d.status.configured && pass && !pass.ok && !d.tunnels.some(t => t.error === pass.error) && (
               <SectionBox>
                 <Alert severity="error">{pass.error}</Alert>
               </SectionBox>
             )}
-            <HostnamesCard d={d} />
-            <TunnelsCard d={d} onCompare={setComparing} />
-            <DifferencesCard d={d} />
-            <ConfigCard key={d.status.settings.accountId} status={d.status} onSaved={() => void refresh()} />
-            <IsolationCard d={d} />
+            {tab === 'policies' && <PoliciesTab d={d} />}
+            {tab === 'tunnels' && (
+              <>
+                <HostnamesCard d={d} />
+                <TunnelsCard d={d} onCompare={setComparing} />
+                <DifferencesCard d={d} />
+                <ConfigCard key={d.status.settings.accountId} status={d.status} onSaved={() => void refresh()} />
+              </>
+            )}
             {comparing !== null && <CompareDialog d={d} first={comparing} onClose={() => setComparing(null)} />}
           </>
         )

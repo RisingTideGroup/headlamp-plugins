@@ -1,0 +1,219 @@
+import { describe, expect, it } from 'vitest';
+import type { Connector, Request } from './api';
+import { accessOf, after, apply, Change, Cluster, deployedBy, diffOf, effect, isBlocked, networkNote, Path, pathOf, pathsOf, planAllow, planBlock, planClean, planUnblock, readCluster, withoutRule } from './network';
+
+const NS = 'kubernetes.io/metadata.name';
+const ns = (name: string) => ({ namespaceSelector: { matchLabels: { [NS]: name } } });
+const policy = (namespace: string, name: string, spec: object, metadata = {}) => ({ apiVersion: 'networking.k8s.io/v1', kind: 'NetworkPolicy', metadata: { namespace, name, resourceVersion: '7', ...metadata }, spec });
+const pod = (namespace: string, owner: string, labels: object, port: number, extra = {}) => ({
+  metadata: { namespace, name: `${owner}-abc-x`, labels, ownerReferences: [{ kind: 'ReplicaSet', name: `${owner}-abc` }] },
+  spec: { containers: [{ ports: [{ name: 'http', containerPort: port }] }], ...extra },
+  status: { phase: 'Running', podIP: '10.1.0.9' },
+});
+const service = (namespace: string, name: string, port: number, targetPort: number | string, selector: object) => ({ metadata: { namespace, name }, spec: { clusterIP: '10.2.0.1', selector, ports: [{ port, targetPort }] } });
+const tunnelDep = (namespace: string) => ({ metadata: { namespace, name: 'cloudflared' }, spec: { selector: { matchLabels: { app: 'cloudflared' } }, template: { metadata: { labels: { app: 'cloudflared' } } } } });
+const INTERNET = { ipBlock: { cidr: '0.0.0.0/0', except: ['10.0.0.0/8', '172.16.0.0/12'] } };
+
+/** As found on a real cluster: this cloudflared reaches the internet, and the api and web pods in public on 8080. */
+const egress = policy('cloudflared', 'cloudflared-egress', {
+  podSelector: { matchLabels: { app: 'cloudflared' } },
+  policyTypes: ['Egress'],
+  egress: [
+    { to: [INTERNET], ports: [{ protocol: 'TCP', port: 7844 }, { protocol: 'UDP', port: 7844 }, { protocol: 'TCP', port: 443 }] },
+    { to: [{ ...ns('public'), podSelector: { matchExpressions: [{ key: 'app', operator: 'In', values: ['api', 'web'] }] } }], ports: [{ protocol: 'TCP', port: 8080 }] },
+  ],
+});
+const cluster = (netpols: unknown[] = [], more: Partial<Cluster> = {}): Cluster => ({
+  services: [
+    service('headlamp', 'headlamp', 80, 'http', { app: 'headlamp' }),
+    service('public', 'web', 80, 8080, { app: 'web' }),
+    service('public', 'admin', 80, 8080, { app: 'admin' }),
+    service('public', 'web-metrics', 9090, 9090, { app: 'web' }),
+  ],
+  deployments: [tunnelDep('cloudflared'), tunnelDep('edge')],
+  pods: [
+    pod('headlamp', 'headlamp', { app: 'headlamp' }, 4466),
+    pod('public', 'web', { app: 'web' }, 8080),
+    pod('public', 'admin', { app: 'admin' }, 8080),
+    pod('cloudflared', 'cloudflared', { app: 'cloudflared' }, 2000),
+    pod('edge', 'cloudflared', { app: 'cloudflared' }, 2000),
+  ],
+  namespaces: Object.fromEntries(['headlamp', 'public', 'cloudflared', 'edge', 'kube-system'].map(n => [n, { [NS]: n }])),
+  cilium: [],
+  unread: [],
+  netpols,
+  ...more,
+});
+const from = { namespace: 'cloudflared', name: 'cloudflared' };
+const url = (name: string, namespace: string, port = 80) => `http://${name}.${namespace}.svc.cluster.local:${port}`;
+const HEADLAMP = url('headlamp', 'headlamp');
+const path = (c: Cluster, to = HEADLAMP, x = from): Path => pathOf(c, 'a.example.org', to, x);
+const names = (l: any[]) => l.map(p => p.metadata.name);
+const text = (x: Change, sign: string) => diffOf(x).filter(l => l.sign === sign).map(l => l.text);
+
+describe('who reaches what', () => {
+  it('compares the pods and the pod port of a policy, not only its namespace', () => {
+    const c = cluster([egress]);
+    expect(names(path(c).egress)).toEqual(['cloudflared-egress']);
+    expect(isBlocked(path(c, url('web', 'public')))).toBe(false);
+    expect(isBlocked(path(c, url('admin', 'public')))).toBe(true); // another pod
+    expect(isBlocked(path(c, url('web-metrics', 'public', 9090)))).toBe(true); // another port
+    expect(isBlocked(path(c, HEADLAMP, { namespace: 'edge', name: 'cloudflared' }))).toBe(false);
+  });
+
+  it('reads port names, port ranges, namespace labels and addresses', () => {
+    const into = (rule: object, more = {}) => isBlocked(path(cluster([policy('headlamp', 'p', { podSelector: {}, policyTypes: ['Ingress'], ingress: [rule] })], more)));
+    const t = ns('cloudflared');
+    expect(into({ from: [t], ports: [{ port: 'http' }] })).toBe(false);
+    expect(into({ from: [t], ports: [{ port: 'metrics' }] })).toBe(true);
+    expect(into({ from: [t], ports: [{ port: 4000, endPort: 5000 }] })).toBe(false);
+    expect(into({ from: [t], ports: [{ protocol: 'UDP', port: 4466 }] })).toBe(true);
+    expect(into({ from: [{ podSelector: {} }] })).toBe(true);
+    expect(into({ from: [{ ...t, podSelector: { matchLabels: { app: 'other' } } }] })).toBe(true);
+    expect(into({ from: [{ namespaceSelector: { matchExpressions: [{ key: 'role', operator: 'Exists' }] } }] }, { namespaces: { cloudflared: { role: 'x' } } })).toBe(false);
+    expect(into({})).toBe(false);
+    expect(into({ from: [INTERNET] })).toBe(true);
+    expect(into({ from: [{ ipBlock: { cidr: '10.1.0.0/16' } }] })).toBe(false);
+    // Cilium does not match pods by address.
+    expect(into({ from: [{ ipBlock: { cidr: '10.1.0.0/16' } }] }, { cilium: [{ metadata: { name: 'x' } }] })).toBe(true);
+  });
+
+  it('adds policies up, and leaves out pods on the node network', () => {
+    const deny = policy('headlamp', 'default-deny', { podSelector: {}, policyTypes: ['Ingress'] });
+    expect(isBlocked(path(cluster([deny])))).toBe(true);
+    expect(isBlocked(path(cluster([deny, policy('headlamp', 'in', { podSelector: {}, ingress: [{ from: [ns('cloudflared')] }] })])))).toBe(false);
+    const host = cluster([deny]);
+    host.pods[0] = pod('headlamp', 'headlamp', { app: 'headlamp' }, 4466, { hostNetwork: true });
+    expect(isBlocked(path(host))).toBe(false);
+  });
+
+  it('says it in one sentence on the Tunnels tab, for the tunnel in question', () => {
+    const on = [{ tunnelId: 't', namespace: 'cloudflared', name: 'cloudflared', replicas: 1 }] as Connector[];
+    expect(networkNote(HEADLAMP, 't', on, cluster([egress]))).toContain('blocked from it by cloudflared/cloudflared-egress');
+    for (const [tunnel, c] of [['other', cluster([egress])], ['t', cluster()], ['t', null]] as const) expect(networkNote(HEADLAMP, tunnel, on, c)).toBe('');
+  });
+
+  it("names Cilium's own policies that could change the answer, for that path", () => {
+    const cilium = [{ metadata: { namespace: 'public', name: 'a' } }, { metadata: { namespace: 'headlamp', name: 'b' } }, { metadata: { name: 'everywhere' } }, { metadata: { namespace: 'headlamp', name: 'headlamp-to-apiserver' } }];
+    expect(path(cluster([], { cilium })).unsure).toEqual(['b', 'everywhere']);
+  });
+
+  it('puts a namespace in words', () => {
+    const c = cluster([egress, policy('public', 'web-in', { podSelector: { matchLabels: { app: 'web' } }, ingress: [{ from: [{ namespaceSelector: {} }], ports: [{ port: 8080 }] }] })]);
+    expect(accessOf(c, 'public', 'Ingress')).toMatchObject({ open: ['admin'], limited: ['web'], rules: [{ pods: 'app=web', peers: 'every namespace', ports: '8080' }] });
+    expect(accessOf(c, 'cloudflared', 'Egress').rules.map(r => `${r.peers}: ${r.ports}`)).toEqual(['the internet: 7844, UDP 7844, 443', 'public (pods app in (api, web)): 8080']);
+    expect(accessOf(c, 'cloudflared', 'Ingress')).toMatchObject({ open: ['cloudflared'], rules: [] });
+  });
+});
+
+describe('allowing a tunnel', () => {
+  it('adds one rule to the policy that blocks it, when that is about these pods alone', () => {
+    const c = cluster([egress]);
+    const [x, ...rest] = planAllow(c, path(c));
+    expect(rest).toEqual([]);
+    expect(x.kind).toBe('change');
+    expect(x.patch).toEqual([{ op: 'add', path: '/spec/egress/-', value: { to: [{ ...ns('headlamp'), podSelector: { matchLabels: { app: 'headlamp' } } }], ports: [{ protocol: 'TCP', port: 4466 }] } }]);
+    expect(text(x, '-')).toEqual([]);
+    expect(text(x, '+')).toHaveLength(10);
+    const then = after(c, [x]);
+    expect(isBlocked(path(then))).toBe(false);
+    expect(isBlocked(path(then, url('admin', 'public')))).toBe(true);
+    expect(isBlocked(path(then, url('web', 'public')))).toBe(false);
+  });
+
+  it('makes a policy of its own where the blocking one covers other pods, on both sides, with DNS if that is blocked too', () => {
+    const deny = (n: string, d: string) => policy(n, 'default-deny', { podSelector: {}, policyTypes: [d] });
+    const c = cluster([deny('cloudflared', 'Egress'), deny('public', 'Ingress')]);
+    c.pods.push(pod('kube-system', 'coredns', { 'k8s-app': 'kube-dns' }, 53));
+    const changes = planAllow(c, path(c, url('web', 'public')));
+    expect(changes.map(x => [x.kind, x.after.metadata.namespace, x.after.metadata.name])).toEqual([
+      ['create', 'cloudflared', 'allow-cloudflared-to-public-web'],
+      ['create', 'public', 'allow-cloudflared-cloudflared-to-web'],
+    ]);
+    expect(JSON.stringify(changes[0].after.spec.egress[1])).toContain('kube-dns');
+    const then = after(c, changes);
+    expect(isBlocked(path(then, url('web', 'public')))).toBe(false);
+    expect(isBlocked(path(then, url('admin', 'public')))).toBe(true);
+    expect(isBlocked(path(then, url('web', 'public'), { namespace: 'edge', name: 'cloudflared' }))).toBe(true);
+  });
+});
+
+describe('blocking other namespaces', () => {
+  const hosts = [
+    { hostname: 'web.example.org', service: url('web', 'public'), tunnel: 't' },
+    { hostname: 'www.example.org', service: url('web', 'public'), tunnel: 't' },
+    { hostname: 'hl.example.org', service: HEADLAMP, tunnel: 't' },
+  ];
+  const on = [{ tunnelId: 't', namespace: 'cloudflared', name: 'cloudflared', replicas: 1 }] as Connector[];
+
+  it('only blocks, says what that cuts off, and keeps what is asked', () => {
+    const c = cluster();
+    const paths = pathsOf(c, hosts, on);
+    const bare = planBlock(c, 'public', []);
+    expect(bare.map(x => x.after.spec)).toEqual([{ podSelector: {}, policyTypes: ['Ingress'], ingress: [{ from: [{ podSelector: {} }] }] }]);
+    const { closed } = effect(c, bare, paths);
+    expect(closed.map(p => p.hostname)).toEqual(['web.example.org', 'www.example.org']);
+    const kept = planBlock(c, 'public', closed);
+    expect(names(kept.map(x => x.after))).toEqual(['allow-cloudflared-cloudflared-to-web', 'block-other-namespaces']);
+    expect(effect(c, kept, paths).closed).toEqual([]);
+    for (const n of ['kube-system', 'cloudflare-tunnel']) expect(() => planBlock(c, n, [])).toThrow();
+  });
+
+  it('undoes itself whole, so that no way in is left to block the rest', () => {
+    const c = cluster();
+    const blocked = after(c, planBlock(c, 'public', pathsOf(c, hosts.slice(0, 1), on)));
+    expect(names(planUnblock(blocked, 'public').map(x => x.before))).toEqual(['block-other-namespaces', 'allow-cloudflared-cloudflared-to-web']);
+    expect(after(blocked, planUnblock(blocked, 'public')).netpols).toEqual([]);
+    // Somebody's own default-deny still needs it.
+    const theirs = after(blocked, [{ kind: 'create', before: null, after: policy('public', 'default-deny', { podSelector: {}, policyTypes: ['Ingress'] }), why: '' }]);
+    expect(names(planUnblock(theirs, 'public').map(x => x.before))).toEqual(['block-other-namespaces']);
+  });
+
+  it('removes one rule, and tells what that closes', () => {
+    const c = cluster([egress]);
+    const x = withoutRule(egress, 'Egress', 1);
+    expect(x.patch).toEqual([{ op: 'remove', path: '/spec/egress/1' }]);
+    expect(text(x, '+')).toEqual([]);
+    expect(effect(c, [x], pathsOf(c, hosts, on)).closed.map(p => p.hostname)).toEqual(['web.example.org', 'www.example.org']);
+  });
+
+  it("removes the installer's policies default-deny first, and leaves one alone that did not come with them", () => {
+    const old = ['ingress-from-cloudflared', 'allow-dns', 'keel-egress', 'default-deny', 'mine'].map(n => policy('keel', n, { podSelector: {} }));
+    const cilium = [{ metadata: { namespace: 'keel', name: 'keel-to-apiserver' } }];
+    expect(names(planClean(cluster(old, { cilium }), 'keel').map(x => x.before))).toEqual(['default-deny', 'allow-dns', 'ingress-from-cloudflared', 'keel-egress', 'keel-to-apiserver']);
+    expect(planClean(cluster([policy('keel', 'default-deny', { podSelector: {} })]), 'keel')).toEqual([]);
+  });
+});
+
+describe('sending it', () => {
+  it('refuses a policy that changed meanwhile, and stops there', async () => {
+    const calls: [string, string, any][] = [];
+    const r: Request = async (p, init) => {
+      calls.push([init!.method!, p, init!.body && JSON.parse(String(init!.body))]);
+      if (init!.method === 'PATCH') throw Object.assign(new Error('test failed'), { status: 422 });
+    };
+    const c = cluster([egress]);
+    const change = planAllow(c, path(c))[0];
+    await expect(apply(r, [change, ...planBlock(c, 'public', [])])).rejects.toThrow('somebody else');
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toBe('/apis/networking.k8s.io/v1/namespaces/cloudflared/networkpolicies/cloudflared-egress');
+    expect(calls[0][2][0]).toEqual({ op: 'test', path: '/metadata/resourceVersion', value: '7' });
+  });
+
+  it('knows who would deploy a policy again', () => {
+    const by = (m: object) => deployedBy({ metadata: m });
+    expect(by({ labels: { 'app.kubernetes.io/managed-by': 'Helm' } })).toBe('Helm');
+    expect(by({ annotations: { 'argocd.argoproj.io/tracking-id': 'x' } })).toBe('Argo CD');
+    expect(by({ annotations: { 'kubectl.kubernetes.io/last-applied-configuration': '{}' } })).toBe('kubectl apply');
+    expect(by({ labels: { 'app.kubernetes.io/managed-by': 'headlamp-cloudflare-tunnel' } })).toBe('');
+  });
+
+  it('says what it could not read; a cluster without Cilium is no failure', async () => {
+    const r = (status: number): Request => async p => {
+      if (p.includes('cilium') || (status === 403 && p.endsWith('/pods'))) throw Object.assign(new Error('x'), { status: p.includes('cilium') ? 404 : 403 });
+      return { items: [] };
+    };
+    expect((await readCluster(r(200))).unread).toEqual([]);
+    expect((await readCluster(r(403))).unread).toEqual(['pods']);
+  });
+});
