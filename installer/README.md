@@ -79,6 +79,8 @@ kubectl label namespace keel pod-security.kubernetes.io/enforce- pod-security.ku
 
 1. In Headlamp > **Cloudflare Tunnel**, add a rule for it (the app's namespace must be labelled
    `tunnel.risingtidegroup.github.io/exposable=true`). It shows Conflict: its DNS still points to the old tunnel.
+   If the app's namespace has network policies of its own, also allow ingress from pods `cloudflared` in
+   namespace `cloudflare-tunnel`; a policy that admits only the old tunnel's namespace blocks ours.
 2. In Cloudflare's DNS, edit that record's target to `<id of our tunnel>.cfargotunnel.com` (the page shows
    the id). Edit, do not delete: a missing name can be remembered for 30 minutes. The rule turns Ready within
    about 30 seconds; until then the hostname answers 404.
