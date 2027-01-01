@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkAccess,
+  checkLogin,
   checkSettings,
+  generatePassword,
   getKeel,
   listHistory,
   parseChangeCause,
@@ -9,7 +11,9 @@ import {
   policyText,
   problemOf,
   problemsIn,
+  readLogin,
   Request,
+  restartKeel,
   roleRules,
   setPaused,
   settingsPatch,
@@ -20,6 +24,7 @@ import {
   turnOn,
   warnings,
   whyNotRunning,
+  writeLogin,
 } from './api';
 
 const deployment = (over: { labels?: object; annotations?: object; containers?: object[]; secrets?: string[]; name?: string } = {}) => ({
@@ -322,6 +327,69 @@ describe('Keel itself', () => {
         ],
       },
     });
-    expect(await whyNotRunning(request)).toMatch(/webhook password is not set/);
+    expect(await whyNotRunning(request)).toMatch(/waits for its webhook login/);
+  });
+});
+
+describe('the webhook login', () => {
+  const KEEL = '/apis/apps/v1/namespaces/keel/deployments/keel';
+  const SECRETS = '/api/v1/namespaces/keel/secrets';
+  const SECRET = `${SECRETS}/keel-auth`;
+  const ref = (name: string, secret = 'keel-auth') => ({ name, valueFrom: { secretKeyRef: { name: secret, key: name } } });
+  const keel = (env: object[]) => ({ spec: { template: { spec: { containers: [{ name: 'keel', env }] } } } });
+  const ours = keel([{ name: 'AUTHENTICATED_WEBHOOKS', value: 'true' }, ref('BASIC_AUTH_USER'), ref('BASIC_AUTH_PASSWORD')]);
+  const secret = { metadata: { resourceVersion: '7' }, data: { BASIC_AUTH_USER: 'a2VlbA==', BASIC_AUTH_PASSWORD: 'csOpxZM=' } };
+
+  it('reads the saved login, UTF-8 included', async () => {
+    const { request } = fake({ [KEEL]: ours, [SECRET]: secret });
+    expect(await readLogin(request)).toEqual({ saved: { user: 'keel', password: 'r\u00e9\u0153', resourceVersion: '7' }, required: true });
+  });
+
+  it('reads an empty Secret and a missing one as not set', async () => {
+    const empty = await readLogin(fake({ [KEEL]: ours, [SECRET]: { metadata: { resourceVersion: '7' } } }).request);
+    expect(empty.saved).toEqual({ user: '', password: '', resourceVersion: '7' });
+    const missing = await readLogin(fake({ [KEEL]: ours }).request);
+    expect(missing.saved).toEqual({ user: '', password: '', resourceVersion: '' });
+  });
+
+  it('says so when Keel does not ask for the login', async () => {
+    const env = [ref('BASIC_AUTH_USER'), ref('BASIC_AUTH_PASSWORD')];
+    expect((await readLogin(fake({ [KEEL]: keel(env) }).request)).required).toBe(false);
+  });
+
+  it('refuses a Keel whose login comes from elsewhere, and passes on a denied read', async () => {
+    for (const env of [[], [ref('BASIC_AUTH_USER'), ref('BASIC_AUTH_PASSWORD', 'other')], [ref('BASIC_AUTH_USER'), { name: 'BASIC_AUTH_PASSWORD', value: 'x' }]])
+      await expect(readLogin(fake({ [KEEL]: keel(env), [SECRET]: secret }).request)).rejects.toThrow(/cannot be changed here/);
+    await expect(readLogin(fake({ [KEEL]: ours }, { [`GET ${SECRET}`]: 403 }).request)).rejects.toThrow('403');
+  });
+
+  it('patches only the two keys of the version it read, or creates the Secret', async () => {
+    const { request, calls } = fake();
+    await writeLogin(request, { user: 'hook', password: 'p' }, '7');
+    await writeLogin(request, { user: 'hook', password: 'p' }, '');
+    const stringData = { BASIC_AUTH_USER: 'hook', BASIC_AUTH_PASSWORD: 'p' };
+    expect(calls[0]).toEqual({
+      method: 'PATCH',
+      path: SECRET,
+      type: 'application/merge-patch+json',
+      body: { metadata: { resourceVersion: '7' }, stringData },
+    });
+    expect(calls[1]).toMatchObject({ method: 'POST', path: SECRETS, body: { kind: 'Secret', metadata: { name: 'keel-auth' }, stringData } });
+  });
+
+  it('restarts Keel itself', async () => {
+    const { request, calls } = fake();
+    await restartKeel(request);
+    expect(calls.map(c => [c.method, c.path])).toEqual([['PATCH', KEEL]]);
+  });
+
+  it('checks what was typed, and generates a password that passes', () => {
+    expect(checkLogin({ user: 'keel', password: '' })).toMatch(/Enter/);
+    expect(checkLogin({ user: 'a:b', password: 'p' })).toMatch(/colon/);
+    expect(checkLogin({ user: 'keel', password: 'p ' })).toMatch(/spaces/);
+    const password = generatePassword();
+    expect(password).toMatch(/^[0-9a-f]{48}$/);
+    expect(generatePassword()).not.toBe(password);
+    expect(checkLogin({ user: 'keel', password })).toBeNull();
   });
 });

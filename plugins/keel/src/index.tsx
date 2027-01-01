@@ -22,8 +22,10 @@ import {
   App,
   Change,
   checkAccess,
+  checkLogin,
   checkSettings,
   DEFAULT_SCHEDULE,
+  generatePassword,
   getKeel,
   grantAccess,
   isSystem,
@@ -31,12 +33,15 @@ import {
   listApps,
   listHistory,
   listProblems,
+  LoginState,
   parseImage,
   policyText,
   Problem,
   problemOf,
+  readLogin,
   Request,
   restart,
+  restartKeel,
   scheduleText,
   setPaused,
   shortVersion,
@@ -44,6 +49,7 @@ import {
   turnOn,
   warnings,
   whyNotRunning,
+  writeLogin,
 } from './api';
 
 const request: Request = (path, init) => ApiProxy.request(path, init ?? {});
@@ -53,6 +59,140 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const when = (iso: string) => (Number.isNaN(Date.parse(iso)) ? iso : new Date(iso).toLocaleString());
 const id = (a: App) => `${a.namespace}/${a.name}`;
 
+// --- the webhook login -------------------------------------------------------------------------
+
+function LoginDialog(props: { paused: boolean; onClose: () => void; onSaved: () => void }) {
+  const [state, setState] = useState<LoginState | null>(null);
+  const [user, setUser] = useState('');
+  const [password, setPassword] = useState('');
+  const [visible, setVisible] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    readLogin(request).then(
+      s => {
+        if (!live) return;
+        setState(s);
+        setUser(s.saved.user || 'keel');
+        setPassword(s.saved.password);
+      },
+      e => live && setError(message(e))
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const saved = state?.saved;
+  const isSet = !!saved?.user && !!saved.password;
+  const changed = !!saved && (user !== saved.user || password !== saved.password);
+  const problem = checkLogin({ user, password });
+
+  function edit(set: (v: string) => void, value: string) {
+    set(value);
+    setDone(false);
+  }
+
+  async function save() {
+    if (!state) return;
+    setBusy(true);
+    setError(null);
+    setDone(false);
+    let written = false;
+    try {
+      if (changed) setState({ ...state, saved: await writeLogin(request, { user, password }, state.saved.resourceVersion) });
+      written = true;
+      if (!props.paused) await restartKeel(request);
+      setDone(true);
+      props.onSaved();
+    } catch (e) {
+      setError(written ? `The login is saved, but Keel was not restarted and may still use the old one: ${message(e)}` : message(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onClose={busy ? undefined : props.onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>Webhook login</DialogTitle>
+      <DialogContent>
+        <Stack spacing={2} sx={{ mt: 1 }}>
+          <Typography variant="body2">
+            GitHub, or anything else that calls Keel's webhooks, signs in with this user and password. Apps that Keel checks on a schedule
+            do not need it.
+          </Typography>
+          {!state && !error && <Loader title="Loading the webhook login" />}
+          {state && (
+            <>
+              {!isSet && <Alert severity="info">No login is set yet. Keel does not start without one.</Alert>}
+              {!state.required && (
+                <Alert severity="warning">
+                  Keel does not ask for this login: AUTHENTICATED_WEBHOOKS is not true on Deployment keel/keel, so anyone who can reach its
+                  webhooks can call them.
+                </Alert>
+              )}
+              <TextField
+                label="User"
+                size="small"
+                value={user}
+                disabled={busy}
+                autoComplete="off"
+                onChange={e => edit(setUser, e.target.value)}
+              />
+              <Stack direction="row" spacing={1} alignItems="center">
+                <TextField
+                  label="Password"
+                  size="small"
+                  fullWidth
+                  type={visible ? 'text' : 'password'}
+                  value={password}
+                  disabled={busy}
+                  autoComplete="new-password"
+                  onChange={e => edit(setPassword, e.target.value)}
+                />
+                <Button size="small" onClick={() => setVisible(!visible)}>
+                  {visible ? 'Hide' : 'Show'}
+                </Button>
+                <Button
+                  size="small"
+                  disabled={busy}
+                  onClick={() => {
+                    edit(setPassword, generatePassword());
+                    setVisible(true);
+                  }}
+                >
+                  Generate
+                </Button>
+              </Stack>
+              {problem && (isSet || password) && <Alert severity="info">{problem}</Alert>}
+              {isSet && changed && !problem && (
+                <Alert severity="warning">Calls that use the old login fail after this. Put the new one in GitHub and any other caller.</Alert>
+              )}
+            </>
+          )}
+          {done && (
+            <Alert severity="success">
+              {props.paused ? 'Saved. Keel uses this login when you resume it.' : 'Saved. Keel is restarting with this login.'}
+            </Alert>
+          )}
+          {error && <Alert severity="error">{error}</Alert>}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={props.onClose} disabled={busy}>
+          Close
+        </Button>
+        <Button variant="contained" onClick={save} disabled={busy || !state || !!problem}>
+          {props.paused ? 'Save' : 'Save and restart Keel'}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 // --- Keel -----------------------------------------------------------------------------------
 
 function KeelCard(props: { keel: Keel; problems: Problem[] | null; onChanged: () => void }) {
@@ -61,6 +201,7 @@ function KeelCard(props: { keel: Keel; problems: Problem[] | null; onChanged: ()
   const [error, setError] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [blocked, setBlocked] = useState<string | null>(null);
+  const [login, setLogin] = useState(false);
   const running = keel.state === 'Running';
   const starting = keel.state === 'Starting';
 
@@ -113,6 +254,9 @@ function KeelCard(props: { keel: Keel; problems: Problem[] | null; onChanged: ()
           <Button variant="outlined" size="small" onClick={toggle} disabled={busy}>
             {keel.state === 'Paused' ? 'Resume' : 'Pause'}
           </Button>
+          <Button variant="outlined" size="small" onClick={() => setLogin(true)}>
+            Webhook login
+          </Button>
         </Stack>
         {error && <Alert severity="error">{error}</Alert>}
         {blocked && <Alert severity="error">{blocked}</Alert>}
@@ -136,6 +280,7 @@ function KeelCard(props: { keel: Keel; problems: Problem[] | null; onChanged: ()
           </Button>
         )}
       </Stack>
+      {login && <LoginDialog paused={keel.state === 'Paused'} onClose={() => setLogin(false)} onSaved={props.onChanged} />}
     </SectionBox>
   );
 }

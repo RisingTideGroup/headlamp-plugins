@@ -47,7 +47,8 @@ Security level and needs no particular network plugin.
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
 `CreateContainerConfigError` and start by themselves once it exists.
 
-Keel's pod waits the same way until its webhook password exists:
+Keel's pod waits the same way until its webhook login exists. Set it under **Auto-updates (Keel)** →
+**Webhook login**, or by hand:
 
 ```bash
 kubectl -n keel patch secret keel-auth \
