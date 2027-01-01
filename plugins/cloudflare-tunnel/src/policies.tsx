@@ -24,6 +24,7 @@ import Typography from '@mui/material/Typography';
 import { Fragment, ReactNode, useState } from 'react';
 import { throughTunnel, toRule } from './api';
 import {
+  after,
   apply,
   Change,
   Cluster,
@@ -532,6 +533,9 @@ export function PoliciesTab({ d }: { d: Data }) {
   );
   const zoneOptions: [string, string][] = [['', 'Anywhere'], [INTERNET_ZONE, 'Internet'], ...names.map((n): [string, string] => [n, n])];
 
+  /** Would something of somebody else still block it? */
+  const stillBlocked = (ns: string, d: Direction) => rowsOf(after(c!, planUnblock(c!, ns, d)), ns, d).some(x => x.action === 'Block');
+
   function ruleRow(ns: string, r: Row, all: Row[]) {
     const { allows } = inShort(all);
     const under = r.action === 'Block' && all.some(x => x.index !== null);
@@ -604,8 +608,8 @@ export function PoliciesTab({ d }: { d: Data }) {
               Block
             </Button>
           )}
-          {r.index === null && into && r.policies.some(isBlock) && (
-            <Button size="small" onClick={() => show({ title: `Stop blocking other namespaces from ${ns}?`, button: 'Stop blocking', make: now => planUnblock(now, ns) })}>
+          {r.action === 'Block' && planUnblock(c!, ns, r.direction).length > 0 && (r.policies.some(isBlock) || !stillBlocked(ns, r.direction)) && (
+            <Button size="small" onClick={() => show({ title: into ? `Stop blocking what comes into ${ns}?` : `Stop blocking what goes out of ${ns}?`, button: 'Stop blocking', make: now => planUnblock(now, ns, r.direction) })}>
               Stop blocking
             </Button>
           )}

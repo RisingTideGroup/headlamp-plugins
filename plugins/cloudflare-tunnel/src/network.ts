@@ -497,26 +497,46 @@ function newPolicy(namespace: string, name: string, podSelector: unknown, d: Dir
   };
 }
 
+/** Made here to let something through, in this version or an earlier one. */
+const isMade = (p: any) => isOurs(p) && /^(rules|allow)-/.test(p.metadata.name);
+
 function withRules(policy: any, d: Direction, add: any[]): Change {
   const key = KEYS[d][0];
   const had = rulesOf(policy, d);
+  const now = types(policy);
+  const other = now.includes(d) ? [] : [{ op: 'replace', path: '/spec/policyTypes', value: [...now, d] }];
   return {
     kind: 'change',
     before: policy,
-    after: { ...policy, spec: { ...policy.spec, [key]: [...had, ...add] } },
-    patch: had.length ? add.map(value => ({ op: 'add', path: `/spec/${key}/-`, value })) : [{ op: 'add', path: `/spec/${key}`, value: add }],
-    why: 'It is the policy that blocks this, and it covers only these pods.',
+    after: { ...policy, spec: { ...policy.spec, ...(other.length ? { policyTypes: [...now, d] } : {}), [key]: [...had, ...add] } },
+    patch: [...other, ...(had.length ? add.map(value => ({ op: 'add', path: `/spec/${key}/-`, value })) : [{ op: 'add', path: `/spec/${key}`, value: add }])],
+    why: '',
   };
 }
 
-/** Take one rule away. A policy made here for that rule goes with it, unless its pods would then be open to everything. */
+/** A policy made here without one direction, so that it no longer limits it; without its last one it is deleted. */
+function withoutDirection(policy: any, d: Direction, why: string): Change {
+  const left = types(policy).filter(t => t !== d);
+  if (!left.length) return { kind: 'delete', before: policy, after: null, why };
+  const key = KEYS[d][0];
+  const { [key]: had, ...spec } = policy.spec;
+  return {
+    kind: 'change',
+    before: policy,
+    after: { ...policy, spec: { ...spec, policyTypes: left } },
+    patch: [{ op: 'replace', path: '/spec/policyTypes', value: left }, ...(had ? [{ op: 'remove', path: `/spec/${key}` }] : [])],
+    why,
+  };
+}
+
+/** Take one rule away. With the last one, a policy made here stops limiting that direction, unless its pods would then be open to everything. */
 export function withoutRule(c: Cluster, policy: any, d: Direction, index: number): Change {
   const key = KEYS[d][0];
   const left = rulesOf(policy, d).filter((_, i) => i !== index);
-  if (!left.length && isOurs(policy) && policy.metadata.name.startsWith('allow-')) {
+  if (!left.length && isMade(policy)) {
     const next = { ...c, netpols: c.netpols.filter(p => p !== policy) };
     const pods = workloads(next).filter(w => w.namespace === policy.metadata.namespace && selects(policy.spec.podSelector, w.labels));
-    if (pods.length && pods.every(w => limiting(next, d, w).length)) return { kind: 'delete', before: policy, after: null, why: 'It was made here for this rule alone.' };
+    if (pods.length && pods.every(w => limiting(next, d, w).length)) return withoutDirection(policy, d, 'This was its last rule.');
   }
   return {
     kind: 'change',
@@ -602,10 +622,26 @@ function sideOf(c: Cluster, x: Pick): Side {
 
 const portsOf = (ports: Port[]) => (ports.length ? { ports: ports.map(p => (p.port === '' ? { protocol: p.protocol } : p)) } : {});
 
+/** One app has one policy made here, however the rule names its pods. */
+function managed(c: Cluster, own: Side): { name: string; selector: any } {
+  const names = distinct(own.pods.map(w => w.name));
+  if (everything(own.selector)) return { name: 'rules-all-apps', selector: {} };
+  if (names.length === 1) {
+    try {
+      const selector = selectorOf(c, own.namespace!, names[0]);
+      const pods = workloads(c).filter(w => w.namespace === own.namespace && selects(selector, w.labels));
+      if (pods.length === own.pods.length && pods.every(w => own.pods.includes(w))) return { name: policyName(`rules-${names[0]}`), selector };
+    } catch {
+      // No label of its own: as the rule names it.
+    }
+  }
+  return { name: policyName(`rules-${own.name}`), selector: own.selector };
+}
+
 /**
- * Open one way, on each side where something blocks it now. The rule goes into the policy that
- * blocks it, if that policy is about those pods alone. In a wider one it would open the same way for
- * other pods, so then it is a policy of its own: policies add up, so the two cannot conflict.
+ * Open one way, on each side where something blocks it now. The rule goes into the policy that is
+ * made here for that app, never into somebody else's: policies add up, so the two cannot conflict,
+ * and a new deployment of theirs does not take the rule away.
  */
 function open(c: Cluster, from: Side, to: Side, ports: Port[], more: any[] = []): Change[] {
   const checks = (w: Workload): { port: number | undefined | null; protocol: string }[] =>
@@ -613,32 +649,25 @@ function open(c: Cluster, from: Side, to: Side, ports: Port[], more: any[] = [])
       ? ports.flatMap(p => [p.port, p.endPort].filter(x => x !== undefined).map(x => ({ port: x === '' ? null : typeof x === 'string' ? w.ports[x] : x, protocol: p.protocol })))
       : [{ port: null, protocol: 'TCP' }];
   const stops = from.pods.flatMap(a => to.pods.flatMap(b => checks(b).map(x => stoppedBy(c, a, b, x.port, x.protocol))));
-  const place = (d: Direction, blocking: any[], own: Side, name: string, rules: any[]): Change => {
-    const wide = everything(own.selector);
-    const about = blocking
-      // One that only closes, or that this page switches on and off, stays as it is.
-      .filter(x => (wide ? everything(x.spec?.podSelector) && rulesOf(x, d).length > 0 && !isBlock(x) : !everything(x.spec?.podSelector)))
-      .filter(x => wide || workloads(c).every(w => w.namespace !== own.namespace || !selects(x.spec.podSelector, w.labels) || own.pods.includes(w)))
-      .sort((a, b) => rulesOf(b, d).length - rulesOf(a, d).length)[0];
-    if (about) return withRules(about, d, rules);
-    const existing = c.netpols.find(x => x.metadata.namespace === own.namespace && x.metadata.name === name);
-    if (existing) return { ...withRules(existing, d, rules), why: 'It was made here for this app.' };
-    return {
-      kind: 'create',
-      before: null,
-      after: newPolicy(own.namespace!, name, own.selector, d, rules),
-      why: wide ? '' : `${blocking.map(x => x.metadata.name).join(', ')} covers other pods too: a rule there would open this for them as well.`,
-    };
+  let changes: Change[] = [];
+  const place = (d: Direction, own: Side, rules: any[]): void => {
+    // A policy limits every pod it covers, so one for pods that nothing limits yet would close them.
+    const pods = own.pods.filter(w => !w.host);
+    const limited = pods.filter(w => limiting(c, d, w).length);
+    const all = everything(own.selector) ? c.netpols.some(p => p.metadata.namespace === own.namespace && types(p).includes(d) && everything(p.spec?.podSelector)) : limited.length === pods.length;
+    if (!all) return distinct(limited.map(w => w.name)).forEach(app => place(d, sideOf(c, { zone: 'namespace', namespace: own.namespace!, app }), rules));
+    const now = after(c, changes);
+    const { name: wanted, selector } = managed(c, own);
+    const named = (n: string) => now.netpols.find(x => x.metadata.namespace === own.namespace && x.metadata.name === n);
+    let name = wanted;
+    // Taken by another policy, or by one for other pods.
+    for (let i = 2; named(name) && !(isOurs(named(name)) && like(named(name).spec?.podSelector, selector)); i++) name = `${wanted}-${i}`;
+    const existing = named(name);
+    const change: Change = existing ? withRules(existing, d, rules) : { kind: 'create', before: null, after: newPolicy(own.namespace!, name, selector, d, rules), why: 'Rules added here for this app go into this policy.' };
+    changes = merge([...changes, change]);
   };
-  const changes: Change[] = [];
-  const egress = union(stops.map(x => x.egress));
-  const ingress = union(stops.map(x => x.ingress));
-  if (egress.length && from.namespace) {
-    changes.push(place('Egress', egress, from, policyName(`allow-${from.name}-to-${to.namespace ? `${to.namespace}-` : ''}${to.name}`), [{ to: [to.peer], ...portsOf(ports) }, ...more]));
-  }
-  if (ingress.length && to.namespace) {
-    changes.push(place('Ingress', ingress, to, policyName(`allow-${from.namespace ? `${from.namespace}-` : ''}${from.name}-to-${to.name}`), [{ from: [from.peer], ...portsOf(ports) }]));
-  }
+  if (from.namespace && stops.some(x => x.egress.length)) place('Egress', from, [{ to: [to.peer], ...portsOf(ports) }, ...more]);
+  if (to.namespace && stops.some(x => x.ingress.length)) place('Ingress', to, [{ from: [from.peer], ...portsOf(ports) }]);
   return changes;
 }
 
@@ -776,22 +805,25 @@ function merge(changes: Change[]): Change[] {
   for (const x of changes) {
     const i = out.findIndex(y => nameOfPolicy(y).name === nameOfPolicy(x).name && nameOfPolicy(y).namespace === nameOfPolicy(x).namespace);
     if (i < 0) out.push(x);
+    else if (x.kind === 'delete') out[i] = { ...x, before: out[i].before };
     else out[i] = { ...out[i], after: x.after, ...(out[i].patch ? { patch: [...out[i].patch!, ...x.patch!] } : {}) };
   }
   return out;
 }
 
-/** Undo planBlock. A way in that it made goes too if it is the last policy on its pods: alone it would block everything else. */
-export function planUnblock(c: Cluster, namespace: string): Change[] {
-  const gone = (p: any): Change => ({ kind: 'delete', before: p, after: null, why: '' });
-  const changes = blockOf(c, namespace).map(gone);
-  const made = (p: any) => isOurs(p) && p.metadata.namespace === namespace && p.metadata.name.startsWith('allow-') && p.spec.policyTypes.includes('Ingress');
-  const next = after(c, changes);
-  for (const p of next.netpols.filter(made)) {
-    const pods = workloads(c).filter(w => w.namespace === namespace && selects(p.spec.podSelector, w.labels));
-    if (pods.every(w => limiting(next, 'Ingress', w).every(made))) changes.push({ ...gone(p), why: 'Left alone, it would block everything else.' });
-  }
-  return changes;
+/** Ways in or out that were made here and are the last policy on their pods: left alone, they would block everything else. */
+function leftovers(c: Cluster, namespace: string, d: Direction): Change[] {
+  const made = (p: any) => isMade(p) && p.metadata.namespace === namespace && types(p).includes(d);
+  return c.netpols
+    .filter(made)
+    .filter(p => workloads(c).every(w => w.namespace !== namespace || !selects(p.spec.podSelector, w.labels) || limiting(c, d, w).every(made)))
+    .map(p => withoutDirection(p, d, 'Left alone, it would block everything else.'));
+}
+
+/** Undo planBlock, with the ways in that were made here if nothing else blocks those pods. */
+export function planUnblock(c: Cluster, namespace: string, d: Direction = 'Ingress'): Change[] {
+  const changes: Change[] = d === 'Ingress' ? blockOf(c, namespace).map(p => ({ kind: 'delete', before: p, after: null, why: '' })) : [];
+  return [...changes, ...leftovers(after(c, changes), namespace, d)];
 }
 
 // --- what our installer and earlier versions of this page left -----------------------------------
@@ -810,7 +842,15 @@ export function planClean(c: Cluster, namespace: string): Change[] {
   if (!found.length) return [];
   // The generic names alone could be somebody else's.
   const generic = found.every(isOurs) ? [] : ['default-deny', 'allow-dns'].flatMap(n => here.filter(p => p.metadata.name === n && p.kind === 'NetworkPolicy'));
-  return [...generic, ...found].map(p => ({ kind: 'delete', before: p, after: null, why: '' }));
+  const gone = (p: any): Change => ({ kind: 'delete', before: p, after: null, why: '' });
+  let now = after(c, [...generic, ...found].map(gone));
+  let ours: Change[] = [];
+  for (const d of ['Ingress', 'Egress'] as const) {
+    const more = leftovers(now, namespace, d);
+    now = after(now, more);
+    ours = merge([...ours, ...more]);
+  }
+  return [...generic.map(gone), ...ours, ...found.map(gone)];
 }
 
 /** Send the changes. One that was planned from an older version of its policy is refused. */

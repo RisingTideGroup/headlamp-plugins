@@ -37,15 +37,16 @@ does it there, and nothing else on the page needs it. It needs `cluster-admin`.
   indented row below them, for what no rule allows. A rule that changes nothing, because a wider one
   allows the same, and a **Block** that an allow-all undoes say so. A rule that the policies at its other end still stop reads **Half
   open**; **Open fully** adds the rule that is missing there.
-- **Allow** and **Add rule** add a rule to the policy that blocks the way if that policy covers those pods alone.
-  If it covers others too, such as a `default-deny`, the rule would open the path for them as well;
-  then it makes a policy of its own. Policies only add up, so the two cannot conflict.
+- **Allow** and **Add rule** write to one policy per app that is made here, `rules-<app>`. Policies
+  only add up, so it cannot conflict with others, and redeploying those does not remove a rule added
+  here. **Edit** and **Remove** change the policy that the rule is in, whoever made it.
 - A policy that came from Helm, Argo CD, Flux or `kubectl apply` can be put back as it was by the
   next deployment. The page says so where it can tell; make the change in the source too.
 - Only Kubernetes `NetworkPolicy` is evaluated. Cilium's own kinds are named when they could change
   the answer. Services whose addresses are written by hand are left out.
 - **Remove the installer's policies** shows where an older `install.yaml`, or the isolation switches
-  this page had before, left some.
+  this page had before, left some. Rules added here go with them where they would be the last policy
+  on their pods, since they would then block everything else.
 
 ## Files
 
