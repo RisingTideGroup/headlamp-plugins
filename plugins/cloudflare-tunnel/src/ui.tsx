@@ -56,9 +56,9 @@ export function useAction(refresh: () => Promise<void>) {
 
 export function stateLabel(state: string, title?: string) {
   const status =
-    ['Ready', 'Running', 'Connected', 'Gets through'].includes(state)
+    ['Ready', 'Running', 'Connected', 'Gets through', 'Allow'].includes(state)
       ? 'success'
-      : ['Pending', 'Waiting', 'Starting', 'Degraded', 'Likely blocked', 'Unknown'].includes(state) || / Cloudflare$| elsewhere$/.test(state)
+      : ['Pending', 'Waiting', 'Starting', 'Degraded', 'Likely blocked', 'Half open', 'Unknown'].includes(state) || / Cloudflare$| elsewhere$/.test(state)
       ? 'warning'
       : ['Stopped', 'Already here'].includes(state)
       ? ''

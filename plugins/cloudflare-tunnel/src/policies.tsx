@@ -1,7 +1,8 @@
-// The Network policies tab: whether each hostname's tunnel can reach its app, and for each namespace
-// what can connect to it and what it can connect to, by which policy. Changes show their YAML first.
+// The Network policies tab, as a firewall shows it: the published hostnames and whether they get
+// through, and one table of rules with filters and a form. Changes show their YAML before they are sent.
 import { Loader, SectionBox } from '@kinvolk/headlamp-plugin/lib/CommonComponents';
 import Alert from '@mui/material/Alert';
+import Autocomplete from '@mui/material/Autocomplete';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Checkbox from '@mui/material/Checkbox';
@@ -11,20 +12,56 @@ import DialogContent from '@mui/material/DialogContent';
 import DialogTitle from '@mui/material/DialogTitle';
 import FormControlLabel from '@mui/material/FormControlLabel';
 import Link from '@mui/material/Link';
+import MenuItem from '@mui/material/MenuItem';
 import Stack from '@mui/material/Stack';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
 import TableHead from '@mui/material/TableHead';
 import TableRow from '@mui/material/TableRow';
+import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
-import { useState } from 'react';
+import { Fragment, ReactNode, useState } from 'react';
 import { throughTunnel, toRule } from './api';
-import { accessOf, apply, blockOf, Change, Cluster, deployedBy, diffOf, Direction, effect, isBlocked, NO_BLOCK, Path, pathsOf, planAllow, planBlock, planClean, planUnblock, withoutRule } from './network';
-import { at, cap, Data, message, request, shortNamesIn, stateLabel, tunnelOf } from './ui';
+import {
+  apply,
+  Change,
+  Cluster,
+  deployedBy,
+  diffOf,
+  Direction,
+  effect,
+  End,
+  INTERNET_ZONE,
+  isBlock,
+  isBlocked,
+  isOpen,
+  NO_BLOCK,
+  parsePort,
+  Path,
+  pathsOf,
+  Peer,
+  peersIn,
+  Pick,
+  planAllow,
+  planBlock,
+  planClean,
+  planEdit,
+  planOtherSide,
+  planRule,
+  planUnblock,
+  Port,
+  portsIn,
+  portText,
+  Row,
+  rowsOf,
+  unchecked,
+  withoutRule,
+  workloads,
+} from './network';
+import { at, Data, message, request, shortNamesIn, stateLabel, tunnelOf } from './ui';
 
 const idOf = (p: Path) => `${p.hostname} ${p.service} ${at(p.from)}`;
-const LEFT = { display: 'block', textAlign: 'left', px: 0 };
 const unique = (l: string[]) => [...new Set(l)].join(', ');
 
 /** Headlamp's own page of a policy, which has the YAML editor. */
@@ -51,19 +88,27 @@ interface Plan {
   /** Hostnames that can be kept reachable while this is done. */
   keep?: Path[];
   warnings?: string[];
+  /** The form that the changes come from, if there is one. */
+  form?: ReactNode;
+  /** Shown while there is nothing to change. */
+  nothing?: string;
   make: (c: Cluster, keep: Path[]) => Change[];
 }
 
 /** What would change, line by line, and what that does to the hostnames. Nothing is sent before the last button. */
 function PlanDialog({ plan, c, paths, onClose }: { plan: Plan; c: Cluster; paths: Path[]; onClose: (done: boolean) => void }) {
-  // As it was when this was opened: what is shown is what is sent.
-  const [seen] = useState(c);
   const [dropped, setDropped] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const keep = plan.keep ?? [];
-  const changes = plan.make(seen, keep.filter(p => !dropped.includes(idOf(p))));
-  const { closed, opened } = effect(seen, changes, paths);
+  let changes: Change[] = [];
+  let problem = '';
+  try {
+    changes = plan.make(c, keep.filter(p => !dropped.includes(idOf(p))));
+  } catch (e) {
+    problem = message(e);
+  }
+  const { closed, opened } = effect(c, changes, paths);
   const owners = [...new Set(changes.filter(x => x.before).map(x => deployedBy(x.before)))].filter(Boolean);
 
   async function go() {
@@ -81,7 +126,8 @@ function PlanDialog({ plan, c, paths, onClose }: { plan: Plan; c: Cluster; paths
     <Dialog open onClose={() => !busy && onClose(!!error)} maxWidth="md" fullWidth>
       <DialogTitle>{plan.title}</DialogTitle>
       <DialogContent>
-        <Stack spacing={1.5}>
+        <Stack spacing={1.5} sx={{ pt: 1 }}>
+          {plan.form}
           {plan.warnings?.map(w => (
             <Alert key={w} severity="warning">
               {w}
@@ -143,6 +189,8 @@ function PlanDialog({ plan, c, paths, onClose }: { plan: Plan; c: Cluster; paths
               </Box>
             );
           })}
+          {problem && <Typography color="text.secondary">{problem}</Typography>}
+          {!problem && !changes.length && plan.nothing && <Alert severity="info">{plan.nothing}</Alert>}
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
@@ -158,31 +206,19 @@ function PlanDialog({ plan, c, paths, onClose }: { plan: Plan; c: Cluster; paths
   );
 }
 
-/** One direction of a namespace: a line per rule, and what no policy limits. */
-function AccessCell({ c, namespace, direction, onRemove }: { c: Cluster; namespace: string; direction: Direction; onRemove: (policy: any, index: number) => void }) {
-  const a = accessOf(c, namespace, direction);
-  const into = direction === 'Ingress';
-  const anything = into ? 'Anything in the cluster' : 'Anything';
+const PRIMARY = { fontWeight: 500 };
+
+function EndCell({ ends }: { ends: End[] }) {
   return (
-    <TableCell sx={{ verticalAlign: 'top' }}>
-      {a.anything && (
-        <Typography variant="body2">
-          {anything}
-          {a.limited.length > 0 && ` ${into ? 'to' : 'from'} ${a.open.join(', ')}`}
-        </Typography>
-      )}
-      {a.rules.map(r => (
-        <Typography key={`${r.policy.metadata.name} ${r.index}`} variant="body2" component="div">
-          {r.index === null ? (a.rules[0].index === null ? 'Nothing' : 'Nothing else') : /^(any|every|the|this|namespaces) ?/.test(r.peers) ? cap(r.peers) : r.peers}
-          {r.ports && `, port ${r.ports}`}
-          <Typography component="span" variant="body2" color="text.secondary">
-            {' '}
-            {into ? 'to' : 'from'} {r.pods}, by {policyLink(r.policy)}
-          </Typography>
-          {r.index !== null && (
-            <Button size="small" sx={{ py: 0, minWidth: 0 }} aria-label={`Remove rule ${r.index + 1} of ${r.policy.metadata.name}`} onClick={() => onRemove(r.policy, r.index!)}>
-              Remove
-            </Button>
+    <TableCell>
+      {ends.map((e, i) => (
+        <Typography key={i} variant="body2" component="div" title={e.selector || undefined}>
+          <span style={PRIMARY}>{e.app}</span>
+          {e.namespace && (
+            <Typography component="span" variant="body2" color="text.secondary">
+              {' '}
+              in {e.namespace}
+            </Typography>
           )}
         </Typography>
       ))}
@@ -190,9 +226,232 @@ function AccessCell({ c, namespace, direction, onRemove }: { c: Cluster; namespa
   );
 }
 
+const ANY = '(any)';
+const RANGE = '(range)';
+const AS_IS = '(as it is)';
+const zoneOf = (p: Pick) => (p.zone === 'namespace' ? p.namespace : p.zone === 'internet' ? INTERNET_ZONE : p.zone === 'any' ? ANY : p.zone === 'range' ? RANGE : AS_IS);
+const appsIn = (c: Cluster, namespace: string) => [...new Set(workloads(c).filter(w => w.namespace === namespace).map(w => w.name))];
+
+/** One end: where, then which app there. */
+function EndPicker({ label, c, value, asIs, onChange }: { label: string; c: Cluster; value: Pick | null; asIs?: string; onChange: (p: Pick) => void }) {
+  const zone = value ? zoneOf(value) : '';
+  const pick = (z: string) =>
+    onChange(z === INTERNET_ZONE ? { zone: 'internet' } : z === ANY ? { zone: 'any' } : z === RANGE ? { zone: 'range', cidr: '' } : { zone: 'namespace', namespace: z, app: '' });
+  return (
+    <Stack direction="row" spacing={1} sx={{ flexGrow: 1 }}>
+      <TextField select size="small" label={label} value={zone} onChange={e => e.target.value !== AS_IS && pick(e.target.value)} sx={{ flex: 1, minWidth: 180 }} SelectProps={{ SelectDisplayProps: { 'aria-label': label } }}>
+        {asIs && <MenuItem value={AS_IS}>{asIs}</MenuItem>}
+        <MenuItem value={INTERNET_ZONE}>Internet</MenuItem>
+        <MenuItem value={RANGE}>IP addresses…</MenuItem>
+        <MenuItem value={ANY}>Any namespace</MenuItem>
+        {Object.keys(c.namespaces)
+          .sort((x, y) => x.localeCompare(y))
+          .map(n => (
+            <MenuItem key={n} value={n}>
+              {n}
+            </MenuItem>
+          ))}
+      </TextField>
+      {value?.zone === 'namespace' && (
+        <TextField
+          select
+          size="small"
+          label="App"
+          value={value.app}
+          onChange={e => onChange({ ...value, app: e.target.value })}
+          sx={{ flex: 1, minWidth: 160 }}
+          InputLabelProps={{ shrink: true }}
+          SelectProps={{ displayEmpty: true, SelectDisplayProps: { 'aria-label': `${label} app` } }}
+        >
+          <MenuItem value="">All apps</MenuItem>
+          {appsIn(c, value.namespace).map(n => (
+            <MenuItem key={n} value={n}>
+              {n}
+            </MenuItem>
+          ))}
+        </TextField>
+      )}
+      {value?.zone === 'range' && <TextField size="small" label="Addresses" placeholder="203.0.113.0/24" value={value.cidr} onChange={e => onChange({ zone: 'range', cidr: e.target.value.trim() })} sx={{ flex: 1 }} />}
+    </Stack>
+  );
+}
+
+/** The ports that the chosen app says it listens on, or any other typed in. */
+function PortPicker({ c, to, ports, onChange }: { c: Cluster; to: { namespace: string; app: string } | null; ports: Port[]; onChange: (p: Port[]) => void }) {
+  const [bad, setBad] = useState('');
+  const listens = to ? workloads(c).filter(w => w.namespace === to.namespace && (!to.app || w.name === to.app)).flatMap(w => w.listens) : [];
+  const names = new Map(listens.map(p => [portText(p), p.name ?? '']));
+  return (
+    <Autocomplete
+      multiple
+      freeSolo
+      size="small"
+      options={[...names.keys()]}
+      value={ports.map(portText)}
+      renderOption={(props, o) => (
+        <li {...props} key={o}>
+          {o}
+          {names.get(o) && ` (${names.get(o)})`}
+        </li>
+      )}
+      onChange={(_, list) => {
+        const read = (list as string[]).map(x => [x, parsePort(x)] as const);
+        setBad(read.filter(([, p]) => !p).map(([x]) => x).join(', '));
+        onChange([...new Map(read.flatMap(([, p]) => (p ? [[portText(p), p] as const] : []))).values()]);
+      }}
+      renderInput={params => (
+        <TextField
+          {...params}
+          label="Ports"
+          placeholder={ports.length ? '' : 'Any port'}
+          InputLabelProps={{ ...params.InputLabelProps, shrink: true }}
+          error={!!bad}
+          helperText={bad ? `${bad} is not a port. Write 8080, UDP 53 or 8000-8100.` : "The app's own port, which can differ from its Service's. Pick one, or type it and press Enter."}
+        />
+      )}
+    />
+  );
+}
+
+/** What the rule form opens with. */
+interface Draft {
+  action: 'Allow' | 'Block';
+  from: Pick | null;
+  to: Pick | null;
+  /** A rule that exists: its own side belongs to the policy, and the other can have several ends. */
+  edit?: { policy: any; direction: Direction; index: number; own: End };
+}
+
+function RuleDialog({ draft, c: now, paths, blockPlan, onClose }: { draft: Draft; c: Cluster; paths: Path[]; blockPlan: (c: Cluster, ns: string) => Plan; onClose: (done: boolean) => void }) {
+  // As it was when this was opened: what is shown is what is sent.
+  const [c] = useState(now);
+  const { edit } = draft;
+  const [action, setAction] = useState(draft.action);
+  const [from, setFrom] = useState(draft.from);
+  const [to, setTo] = useState(draft.to);
+  const [peers, setPeers] = useState<Peer[]>(edit ? peersIn(c, edit.policy, edit.direction, edit.index) : []);
+  const [ports, setPorts] = useState<Port[]>(edit ? portsIn(edit.policy, edit.direction, edit.index) : []);
+
+  if (edit) {
+    const into = edit.direction === 'Ingress';
+    const own = (
+      <TextField size="small" label={into ? 'To' : 'From'} value={`${edit.own.app} in ${edit.policy.metadata.namespace}`} disabled helperText={`Set by the policy ${edit.policy.metadata.name}. For another app, add a rule.`} />
+    );
+    const set = (i: number, p: Peer | null) => setPeers(peers.flatMap((x, j) => (i !== j ? [x] : p ? [p] : [])));
+    const others = (
+      <Stack spacing={1}>
+        {!peers.length && <Typography variant="body2">{into ? 'From' : 'To'} anything</Typography>}
+        {peers.map((p, i) => (
+          <Stack key={i} direction="row" spacing={1} alignItems="center">
+            <EndPicker
+              label={into ? 'From' : 'To'}
+              c={c}
+              value={p.pick}
+              asIs={p.pick.zone === 'as-is' ? `${p.pick.end.app}${p.pick.end.namespace ? ` in ${p.pick.end.namespace}` : ''}` : undefined}
+              onChange={pick => set(i, { pick })}
+            />
+            {peers.length > 1 && (
+              <Button size="small" onClick={() => set(i, null)}>
+                Remove
+              </Button>
+            )}
+          </Stack>
+        ))}
+        <Box>
+          <Button size="small" onClick={() => setPeers([...peers, { pick: { zone: 'namespace', namespace: edit.policy.metadata.namespace, app: '' } }])}>
+            {peers.length ? 'Add another' : 'Limit it'}
+          </Button>
+        </Box>
+      </Stack>
+    );
+    const first = peers.length === 1 && peers[0].pick.zone === 'namespace' ? peers[0].pick : null;
+    const apps = workloads(c).filter(w => w.namespace === edit.policy.metadata.namespace && edit.own.app.split(', ').includes(w.name));
+    const target = into ? { namespace: edit.policy.metadata.namespace as string, app: apps.length === 1 ? apps[0].name : '' } : first;
+    return (
+      <PlanDialog
+        c={c}
+        paths={paths}
+        onClose={onClose}
+        plan={{
+          title: `Edit a rule of ${edit.policy.metadata.name}`,
+          button: 'Save',
+          nothing: 'Nothing is changed yet.',
+          form: (
+            <>
+              {into ? others : own}
+              {into ? own : others}
+              <PortPicker c={c} to={target} ports={ports} onChange={setPorts} />
+            </>
+          ),
+          make: x => planEdit(x, edit.policy, edit.direction, edit.index, peers, ports),
+        }}
+      />
+    );
+  }
+
+  const chooseAction = (
+    <TextField select size="small" label="Action" value={action} onChange={e => setAction(e.target.value as Draft['action'])} SelectProps={{ SelectDisplayProps: { 'aria-label': 'Action' } }}>
+      <MenuItem value="Allow">Allow</MenuItem>
+      <MenuItem value="Block">Block other namespaces</MenuItem>
+    </TextField>
+  );
+  if (action === 'Block') {
+    const ns = to?.zone === 'namespace' ? to.namespace : '';
+    const form = (
+      <>
+        {chooseAction}
+        <TextField size="small" label="From" value="Anything outside the namespace that no rule allows" disabled />
+        <TextField select size="small" label="To" value={ns} onChange={e => setTo({ zone: 'namespace', namespace: e.target.value, app: '' })} helperText="Kubernetes can't block one app or address by name. It can only block everything that no rule allows." SelectProps={{ SelectDisplayProps: { 'aria-label': 'To' } }}>
+          {Object.keys(c.namespaces)
+            .filter(n => !NO_BLOCK.includes(n))
+            .sort((x, y) => x.localeCompare(y))
+            .map(n => (
+              <MenuItem key={n} value={n}>
+                {n}
+              </MenuItem>
+            ))}
+        </TextField>
+      </>
+    );
+    const plan: Plan = !ns
+      ? { title: 'Add a rule', button: 'Block', form, make: () => [] }
+      : !isOpen(c, ns)
+      ? { title: 'Add a rule', button: 'Block', form, make: () => [], nothing: `${ns} is blocked already: its policies cover all its apps.` }
+      : { ...blockPlan(c, ns), title: 'Add a rule', form };
+    return <PlanDialog key={ns} c={c} paths={paths} onClose={onClose} plan={plan} />;
+  }
+  return (
+    <PlanDialog
+      c={c}
+      paths={paths}
+      onClose={onClose}
+      plan={{
+        title: 'Add a rule',
+        button: 'Allow',
+        nothing: from && to ? 'Nothing blocks this now, so no rule is needed. To close a namespace to everything else, choose Block other namespaces.' : undefined,
+        form: (
+          <>
+            {chooseAction}
+            <EndPicker label="From" c={c} value={from} onChange={setFrom} />
+            <EndPicker label="To" c={c} value={to} onChange={p => (setTo(p), setPorts([]))} />
+            <PortPicker c={c} to={to?.zone === 'namespace' ? to : null} ports={ports} onChange={setPorts} />
+          </>
+        ),
+        make: x => (from && to ? planRule(x, from, to, ports) : []),
+      }}
+    />
+  );
+}
+
+const inZone = (zones: string[] | null, want: string) => !want || !zones || zones.includes(want);
+
 export function PoliciesTab({ d }: { d: Data }) {
-  const [plan, setPlan] = useState<Plan | null>(null);
+  const [plan, setPlan] = useState<{ plan: Plan; c: Cluster } | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [all, setAll] = useState(false);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [action, setAction] = useState('');
   const c = d.cluster;
   if (!c) return <Loader title="Reading the network policies" />;
   if (c.unread.length) {
@@ -218,65 +477,136 @@ export function PoliciesTab({ d }: { d: Data }) {
   const strangers = connectors.filter(x => x.replicas > 0 && !d.tunnels.some(t => t.id === x.tunnelId));
   const blind = d.connectors === null;
 
-  const allow = (p: Path) =>
-    setPlan({ title: `Let the tunnel reach ${p.hostname}`, button: 'Allow', make: now => planAllow(now, p) });
-  const block = (ns: string) => {
-    const warnings = ['Load balancers, ingress controllers and monitoring in other namespaces are cut off from it as well, unless a policy lets them in.'];
+  /** What is shown stays what is sent, also if the page reads the cluster again meanwhile. */
+  const show = (p: Plan) => setPlan({ plan: p, c });
+  const allow = (p: Path) => show({ title: `Let the tunnel reach ${p.hostname}`, button: 'Allow', make: now => planAllow(now, p) });
+  const blockPlan = (x: Cluster, ns: string): Plan => {
+    const warnings = ['Load balancers, ingress controllers and monitoring in other namespaces are cut off from it as well, unless a rule allows them.'];
     if (strangers.length) warnings.push(`The cloudflared ${unique(strangers.map(at))} serves a tunnel that is not on this page. Its hostnames are not known here, so they are not checked.`);
     if (ns === 'headlamp' && !throughTunnel(window.location.hostname, d.routes)) warnings.push('You did not open this page through one of these hostnames. If this is the Headlamp in namespace headlamp, you may lose it.');
-    setPlan({
-      title: `Block other namespaces from ${ns}?`,
-      button: 'Block',
-      keep: effect(c, planBlock(c, ns, []), paths).closed,
-      warnings,
-      make: (now, keep) => planBlock(now, ns, keep),
-    });
+    return { title: '', button: 'Block', keep: effect(x, planBlock(x, ns, []), paths).closed, warnings, make: (now, keep) => planBlock(now, ns, keep) };
   };
-  const remove = (policy: any, direction: Direction, index: number) =>
-    setPlan({ title: `Remove this rule from ${policy.metadata.name}?`, button: 'Remove', danger: true, make: () => [withoutRule(policy, direction, index)] });
+  const close = (changed: boolean) => {
+    setPlan(null);
+    setDraft(null);
+    if (changed) void d.refreshCluster();
+  };
 
   const names = Object.keys(c.namespaces).sort((a, b) => a.localeCompare(b));
-  const busyOnes = names.filter(n => c.netpols.some(p => p.metadata.namespace === n) || paths.some(p => p.to!.namespace === n || p.from.namespace === n));
-  const foreign = c.cilium.filter(p => paths.some(x => x.unsure.includes(p.metadata.name)) || !p.metadata.namespace);
+  const used = names.filter(n => n === from || n === to || c.netpols.some(p => p.metadata.namespace === n) || paths.some(p => p.to!.namespace === n || p.from.namespace === n));
+  const filtered = !!(from || to || action);
+  const groups = (all ? names : used)
+    .map(ns => ({
+      ns,
+      rows: [...rowsOf(c, ns, 'Ingress'), ...rowsOf(c, ns, 'Egress')].filter(r => inZone(r.zones.from, from) && inZone(r.zones.to, to) && (!action || (action === 'Half' ? !!r.otherSide : r.action === action))),
+    }))
+    .filter(g => g.rows.length);
+  const foreign = unchecked(c);
+  const filter = (label: string, value: string, set: (v: string) => void, options: [string, string][]) => (
+    <TextField select size="small" label={label} value={value} onChange={e => set(e.target.value)} sx={{ minWidth: 170 }} InputLabelProps={{ shrink: true }} SelectProps={{ displayEmpty: true, SelectDisplayProps: { 'aria-label': `Show ${label}` } }}>
+      {options.map(([v, text]) => (
+        <MenuItem key={v} value={v}>
+          {text}
+        </MenuItem>
+      ))}
+    </TextField>
+  );
+  const zoneOptions: [string, string][] = [['', 'Anywhere'], [INTERNET_ZONE, 'Internet'], ...names.map((n): [string, string] => [n, n])];
+
+  function ruleRow(ns: string, r: Row) {
+    const [policy] = r.policies;
+    const into = r.direction === 'Ingress';
+    const half = r.otherSide?.all;
+    const waiting = r.otherSide?.apps.map(a => `${a.name} in ${a.namespace}`) ?? [];
+    return (
+      <TableRow key={`${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index}`} data-rule={`${ns} ${r.direction} ${r.action} ${policy?.metadata.name ?? ''} ${r.index ?? ''}`.trim()} hover>
+        <TableCell sx={{ whiteSpace: 'nowrap' }}>{stateLabel(half ? 'Half open' : r.action)}</TableCell>
+        <TableCell>{into ? 'In' : 'Out'}</TableCell>
+        <EndCell ends={r.from} />
+        <EndCell ends={r.to} />
+        <TableCell sx={{ whiteSpace: 'nowrap' }}>{r.ports === 'any' ? 'Any' : r.ports}</TableCell>
+        <TableCell>
+          {r.policies.length
+            ? r.policies.map((p, i) => (
+                <span key={p.metadata.name}>
+                  {i > 0 && ', '}
+                  {policyLink(p)}
+                </span>
+              ))
+            : 'No policy'}
+          {waiting.length > 0 && (
+            <Typography variant="body2" color="text.secondary">
+              Still blocked {into ? 'going out of' : 'coming into'} {waiting.length > 3 ? `${waiting.length} apps` : waiting.join(', ')}
+            </Typography>
+          )}
+        </TableCell>
+        <TableCell align="right" sx={{ whiteSpace: 'nowrap', py: 0.25 }}>
+          {half && (
+            <Button size="small" onClick={() => show({ title: 'Open the other side too', button: 'Allow', make: now => planOtherSide(now, policy, r.direction, r.index!) })}>
+              Open fully
+            </Button>
+          )}
+          {r.index !== null && (
+            <>
+              <Button size="small" onClick={() => setDraft({ action: 'Allow', from: null, to: null, edit: { policy, direction: r.direction, index: r.index!, own: (into ? r.to : r.from)[0] } })}>
+                Edit
+              </Button>
+              <Button size="small" color="error" onClick={() => show({ title: `Remove this rule from ${policy.metadata.name}?`, button: 'Remove', danger: true, make: now => [withoutRule(now, policy, r.direction, r.index!)] })}>
+                Remove
+              </Button>
+            </>
+          )}
+          {r.index === null && into && r.action === 'Allow' && !NO_BLOCK.includes(ns) && (
+            <Button size="small" disabled={blind} onClick={() => setDraft({ action: 'Block', from: null, to: { zone: 'namespace', namespace: ns, app: '' } })}>
+              Block
+            </Button>
+          )}
+          {r.index === null && into && r.policies.some(isBlock) && (
+            <Button size="small" onClick={() => show({ title: `Stop blocking other namespaces from ${ns}?`, button: 'Stop blocking', make: now => planUnblock(now, ns) })}>
+              Stop blocking
+            </Button>
+          )}
+        </TableCell>
+      </TableRow>
+    );
+  }
 
   return (
     <>
-      <SectionBox title="Can each tunnel reach its app?">
+      <SectionBox title="Published hostnames">
         <Stack spacing={1}>
-          {foreign.length > 0 && (
-            <Alert severity="warning">
-              This cluster also has policies of Cilium&apos;s own kind, which this page does not check: {unique(foreign.map(p => p.metadata.name))}. They can block or allow more than is shown here.
-            </Alert>
-          )}
           {blind && <Alert severity="warning">Which cloudflared runs where could not be read, so nothing can be said about the hostnames.</Alert>}
-          <Table size="small">
+          <Table size="small" sx={{ '& td': { verticalAlign: 'top' } }}>
             <TableHead>
               <TableRow>
-                {['Hostname', 'App', 'Served by', '', ''].map((h, i) => (
+                {['Hostname', 'Comes in through', 'Goes to', 'Port', 'State', ''].map((h, i) => (
                   <TableCell key={i}>{h}</TableCell>
                 ))}
               </TableRow>
             </TableHead>
             <TableBody>
               {paths.map(p => (
-                <TableRow key={idOf(p)} data-path={`${p.hostname} ${at(p.from)}`}>
+                <TableRow key={idOf(p)} data-path={`${p.hostname} ${at(p.from)}`} hover>
+                  <TableCell>{p.hostname}</TableCell>
+                  <EndCell ends={[{ app: p.from.name, namespace: p.from.namespace, selector: '' }]} />
+                  <EndCell ends={[{ app: p.to!.name, namespace: p.to!.namespace, selector: '' }]} />
+                  <TableCell>{/:(\d+)$/.exec(p.service)?.[1]}</TableCell>
                   <TableCell>
-                    {p.hostname}
-                    {isBlocked(p) && (
-                      <Typography variant="body2" color="text.secondary" component="div">
-                        Blocked by{' '}
-                        {[...p.egress, ...p.ingress].map((x, i) => (
-                          <span key={at(x.metadata)}>
-                            {i > 0 && ', '}
-                            {policyLink(x)} in {x.metadata.namespace}
-                          </span>
-                        ))}
-                      </Typography>
+                    {stateLabel(isBlocked(p) ? 'Blocked' : 'Gets through')}
+                    {(['egress', 'ingress'] as const).map(side =>
+                      p[side].length ? (
+                        <Typography key={side} variant="body2" color="text.secondary" component="div">
+                          {side === 'egress' ? `Going out of ${p.from.namespace}` : `Coming into ${p.to!.namespace}`}, by{' '}
+                          {p[side].map((x, i) => (
+                            <span key={at(x.metadata)}>
+                              {i > 0 && ', '}
+                              {policyLink(x)}
+                            </span>
+                          ))}
+                        </Typography>
+                      ) : null
                     )}
                   </TableCell>
-                  <TableCell>{at(p.to!)}</TableCell>
-                  <TableCell>{at(p.from)}</TableCell>
-                  <TableCell>{stateLabel(isBlocked(p) ? 'Blocked' : 'Gets through')}</TableCell>
                   <TableCell align="right">
                     {isBlocked(p) && (
                       <Button size="small" variant="outlined" onClick={() => allow(p)}>
@@ -291,81 +621,81 @@ export function PoliciesTab({ d }: { d: Data }) {
           {!paths.length && !blind && <Typography color="text.secondary">No hostname here is served by a cloudflared in this cluster.</Typography>}
         </Stack>
       </SectionBox>
-      <SectionBox title="Namespaces">
-        <Stack spacing={1}>
-          <Typography variant="body2">
-            Without a policy, every pod can connect to every other. <b>Block other namespaces</b> only closes: from then on a namespace takes connections from its own pods, and from what
-            its policies below let in. To change more than one rule, open the policy by its name.
+      <SectionBox title="Rules">
+        <Stack spacing={1.5}>
+          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+            {filter('From', from, setFrom, zoneOptions)}
+            {filter('To', to, setTo, zoneOptions)}
+            {filter('Action', action, setAction, [['', 'All'], ['Allow', 'Allow'], ['Block', 'Block'], ['Half', 'Not open on both sides']])}
+            {filtered && (
+              <Button size="small" onClick={() => (setFrom(''), setTo(''), setAction(''))}>
+                Clear
+              </Button>
+            )}
+            <Box sx={{ flexGrow: 1 }} />
+            <Button
+              variant="contained"
+              disabled={blind}
+              onClick={() => {
+                const start = (z: string): Pick | null => (z === INTERNET_ZONE ? { zone: 'internet' } : z ? { zone: 'namespace', namespace: z, app: '' } : null);
+                setDraft({ action: 'Allow', from: start(from), to: start(to) });
+              }}
+            >
+              Add rule
+            </Button>
+          </Stack>
+          <Typography variant="body2" color="text.secondary">
+            The order of rules does not matter: whatever an Allow matches gets through, and Block is what happens to the rest. Inside the cluster both ends have a say, so a connection needs an Allow
+            going out and one coming in wherever that end has a Block.
           </Typography>
-          <Table size="small">
+          <Table size="small" sx={{ '& td': { verticalAlign: 'top' } }}>
             <TableHead>
               <TableRow>
-                {['Namespace', 'Can connect to it', 'It can connect to'].map(h => (
-                  <TableCell key={h}>{h}</TableCell>
+                {['Action', 'Direction', 'From', 'To', 'Port', 'Policy', ''].map((h, i) => (
+                  <TableCell key={i}>{h}</TableCell>
                 ))}
               </TableRow>
             </TableHead>
             <TableBody>
-              {(all ? names : busyOnes).map(ns => {
-                const open = accessOf(c, ns, 'Ingress');
-                const clean = planClean(c, ns);
-                return (
-                  <TableRow key={ns} data-namespace={ns}>
-                    <TableCell sx={{ verticalAlign: 'top' }}>
-                      <Typography variant="body2">
-                        <b>{ns}</b>
-                      </Typography>
-                      {blockOf(c, ns).length > 0 ? (
-                        <Button size="small" sx={LEFT} onClick={() => setPlan({ title: `Stop blocking other namespaces from ${ns}?`, button: 'Stop blocking', make: now => planUnblock(now, ns) })}>
-                          Stop blocking
-                        </Button>
-                      ) : (
-                        !NO_BLOCK.includes(ns) &&
-                        open.anything && (
-                          <Button size="small" sx={LEFT} disabled={blind} onClick={() => block(ns)}>
-                            Block other namespaces
-                          </Button>
-                        )
-                      )}
-                      {clean.length > 0 && (
+              {groups.map(({ ns, rows }) => (
+                <Fragment key={ns}>
+                  <TableRow data-namespace={ns} sx={{ bgcolor: 'action.hover' }}>
+                    <TableCell colSpan={4}>
+                      <b>{ns}</b>
+                    </TableCell>
+                    <TableCell colSpan={3} align="right" sx={{ py: 0 }}>
+                      {planClean(c, ns).length > 0 && (
                         <Button
                           size="small"
-                          sx={LEFT}
-                          onClick={() =>
-                            setPlan({ title: `Remove the policies that our installer or an earlier version of this page put in ${ns}?`, button: 'Remove', danger: true, make: now => planClean(now, ns) })
-                          }
+                          onClick={() => show({ title: `Remove the policies that our installer or an earlier version of this page put in ${ns}?`, button: 'Remove', danger: true, make: now => planClean(now, ns) })}
                         >
                           Remove the installer&apos;s policies
                         </Button>
                       )}
                     </TableCell>
-                    <AccessCell c={c} namespace={ns} direction="Ingress" onRemove={(p, i) => remove(p, 'Ingress', i)} />
-                    <AccessCell c={c} namespace={ns} direction="Egress" onRemove={(p, i) => remove(p, 'Egress', i)} />
                   </TableRow>
-                );
-              })}
+                  {rows.map(r => ruleRow(ns, r))}
+                </Fragment>
+              ))}
             </TableBody>
           </Table>
-          {busyOnes.length < names.length && (
+          {!groups.length && <Typography color="text.secondary">No rule matches these filters.</Typography>}
+          {foreign.length > 0 && (
+            <Typography variant="body2" color="text.secondary">
+              Not in this table: Cilium&apos;s own policies {unique(foreign.map(p => p.metadata.name))}. They can block or allow more than is shown here.
+            </Typography>
+          )}
+          {used.length < names.length && (
             <Box>
               <Button size="small" onClick={() => setAll(!all)}>
-                {all ? 'Show only those with a policy or a hostname' : `Show all ${names.length} namespaces`}
+                {all ? 'Show only namespaces with a policy or a hostname' : `Show all ${names.length} namespaces`}
               </Button>
             </Box>
           )}
         </Stack>
       </SectionBox>
-      {plan && (
-        <PlanDialog
-          plan={plan}
-          c={c}
-          paths={paths}
-          onClose={changed => {
-            setPlan(null);
-            if (changed) void d.refreshCluster();
-          }}
-        />
-      )}
+      {plan && <PlanDialog plan={plan.plan} c={plan.c} paths={paths} onClose={close} />}
+      {draft && <RuleDialog draft={draft} c={c} paths={paths} blockPlan={blockPlan} onClose={close} />}
     </>
   );
 }

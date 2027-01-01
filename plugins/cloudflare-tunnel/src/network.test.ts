@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Connector, Request } from './api';
-import { accessOf, after, apply, Change, Cluster, deployedBy, diffOf, effect, isBlocked, networkNote, Path, pathOf, pathsOf, planAllow, planBlock, planClean, planUnblock, readCluster, withoutRule } from './network';
+import { after, apply, Change, Cluster, deployedBy, diffOf, effect, isBlocked, isOpen, networkNote, parsePort, Path, pathOf, pathsOf, peersIn, Pick, planAllow, planBlock, planClean, planEdit, planOtherSide, planRule, planUnblock, portsIn, portText, readCluster, rowsOf, unchecked, withoutRule } from './network';
 
 const NS = 'kubernetes.io/metadata.name';
 const ns = (name: string) => ({ namespaceSelector: { matchLabels: { [NS]: name } } });
@@ -98,11 +98,99 @@ describe('who reaches what', () => {
     expect(path(cluster([], { cilium })).unsure).toEqual(['b', 'everywhere']);
   });
 
-  it('puts a namespace in words', () => {
-    const c = cluster([egress, policy('public', 'web-in', { podSelector: { matchLabels: { app: 'web' } }, ingress: [{ from: [{ namespaceSelector: {} }], ports: [{ port: 8080 }] }] })]);
-    expect(accessOf(c, 'public', 'Ingress')).toMatchObject({ open: ['admin'], limited: ['web'], rules: [{ pods: 'app=web', peers: 'every namespace', ports: '8080' }] });
-    expect(accessOf(c, 'cloudflared', 'Egress').rules.map(r => `${r.peers}: ${r.ports}`)).toEqual(['the internet: 7844, UDP 7844, 443', 'public (pods app in (api, web)): 8080']);
-    expect(accessOf(c, 'cloudflared', 'Ingress')).toMatchObject({ open: ['cloudflared'], rules: [] });
+  it('leaves out a Cilium policy that only forbids addresses', () => {
+    const p = (spec: object) => ({ metadata: { name: 'x' }, spec });
+    const deny = { enableDefaultDeny: { egress: false }, egressDeny: [{ toCIDR: ['169.254.169.254/32'] }] };
+    expect(unchecked(cluster([], { cilium: [p(deny)] }))).toEqual([]);
+    for (const spec of [{ egressDeny: deny.egressDeny }, { ...deny, egressDeny: [{ toEntities: ['world'] }] }, { ...deny, ingressDeny: [{}] }]) expect(unchecked(cluster([], { cilium: [p(spec)] }))).toHaveLength(1);
+  });
+});
+
+describe('the rule table', () => {
+  const say = (c: Cluster, n: string, d: 'Ingress' | 'Egress') =>
+    rowsOf(c, n, d).map(r => `${r.action} ${[r.from, r.to].map(l => l.map(e => e.app + (e.namespace ? `@${e.namespace}` : '')).join('+')).join(' > ')} ${r.ports}${r.otherSide ? (r.otherSide.all ? ' half' : ' partly') : ''} ${names(r.policies).join()}`.trim());
+  const deny = (n: string, ...d: string[]) => policy(n, 'default-deny', { podSelector: {}, policyTypes: d });
+
+  it('has one row per rule, then what happens to the rest', () => {
+    const c = cluster([egress, policy('public', 'web-in', { podSelector: { matchLabels: { app: 'web' } }, ingress: [{ from: [{ namespaceSelector: {} }], ports: [{ port: 8080 }, { protocol: 'UDP', port: 8080 }] }] })]);
+    expect(say(c, 'public', 'Ingress')).toEqual(['Allow all apps@any namespace > web TCP/UDP 8080 web-in', 'Allow anything > admin any', 'Block anything else > web any web-in']);
+    expect(say(c, 'cloudflared', 'Egress')).toEqual([
+      'Allow cloudflared > the internet TCP/UDP 7844, TCP 443 cloudflared-egress',
+      'Allow cloudflared > web@public TCP 8080 cloudflared-egress',
+      'Block all apps > anything else any cloudflared-egress',
+    ]);
+    expect(say(c, 'cloudflared', 'Ingress')).toEqual(['Allow anything > all apps any']);
+    expect(rowsOf(c, 'cloudflared', 'Egress').map(r => r.zones.to)).toEqual([['Internet'], ['public'], null]);
+  });
+
+  it('names the policy that closes, and counts one in a namespace without pods', () => {
+    const c = cluster([deny('public', 'Ingress'), policy('public', 'in', { podSelector: {}, ingress: [{ from: [ns('edge')] }] }), deny('empty', 'Ingress')]);
+    c.namespaces.empty = {};
+    expect(say(c, 'public', 'Ingress').pop()).toBe('Block anything else > all apps any default-deny');
+    expect(say(c, 'empty', 'Ingress')).toEqual(['Block anything > all apps any default-deny']);
+    expect([isOpen(c, 'public'), isOpen(c, 'empty'), isOpen(c, 'headlamp')]).toEqual([false, false, true]);
+  });
+
+  it('says when an Allow opens nothing, because the other end blocks it', () => {
+    const rule = (n: string) => ({ from: [ns('cloudflared'), ns(n)], ports: [{ port: 4466 }] });
+    const c = (n: string) => cluster([egress, policy('headlamp', 'in', { podSelector: {}, ingress: [rule(n)] })]);
+    expect(say(c('cloudflared'), 'headlamp', 'Ingress')[0]).toContain(' half ');
+    expect(say(c('edge'), 'headlamp', 'Ingress')[0]).toContain(' partly ');
+    const anyPort = cluster([policy('headlamp', 'in', { podSelector: {}, ingress: [{ from: [ns('cloudflared')], ports: [{ port: 4466 }] }] }), policy('cloudflared', 'out', { podSelector: {}, policyTypes: ['Egress'], egress: [{ to: [ns('headlamp')] }, { to: [ns('public')] }] })]);
+    expect(say(anyPort, 'cloudflared', 'Egress')[0]).not.toMatch(/half|partly/);
+    const edge = c('edge');
+    const [r] = rowsOf(edge, 'headlamp', 'Ingress');
+    expect(r.otherSide).toMatchObject({ apps: [{ namespace: 'cloudflared', name: 'cloudflared' }] });
+    const fixed = after(edge, planOtherSide(edge, r.policies[0], 'Ingress', 0));
+    expect(say(fixed, 'headlamp', 'Ingress')[0]).not.toMatch(/half|partly/);
+    expect(isBlocked(path(fixed))).toBe(false);
+  });
+});
+
+describe('the rule form', () => {
+  const at = (namespace: string, app = ''): Pick => ({ zone: 'namespace', namespace, app });
+  const tcp = (port: number) => [{ protocol: 'TCP', port }];
+
+  it('opens what was asked and nothing else, on every side that blocks', () => {
+    const closed = policy('public', 'default-deny', { podSelector: {}, policyTypes: ['Ingress'] });
+    const c = cluster([egress, closed]);
+    const x = planRule(c, at('cloudflared', 'cloudflared'), at('public', 'admin'), tcp(8080));
+    expect(x.map(y => [y.kind, y.after.metadata.name])).toEqual([['change', 'cloudflared-egress'], ['create', 'allow-cloudflared-cloudflared-to-admin']]);
+    const then = after(c, x);
+    expect(isBlocked(path(then, url('admin', 'public')))).toBe(false);
+    expect(isBlocked(path(then, url('web', 'public')))).toBe(true);
+    expect(isBlocked(path(then, url('admin', 'public'), { namespace: 'edge', name: 'cloudflared' }))).toBe(true);
+    expect(planRule(then, at('cloudflared', 'cloudflared'), at('public', 'admin'), tcp(8080))).toEqual([]);
+    expect(planRule(cluster(), at('edge'), at('public'), [])).toEqual([]);
+  });
+
+  it('takes the internet, addresses, whole namespaces and every port', () => {
+    const c = cluster([policy('public', 'default-deny', { podSelector: {}, policyTypes: ['Ingress', 'Egress'] })]);
+    const spec = (from: Pick, to: Pick, ports = tcp(443) as ReturnType<typeof portsIn>) => planRule(c, from, to, ports).map(x => x.after.spec);
+    expect(spec(at('public', 'web'), { zone: 'internet' })).toMatchObject([{ podSelector: { matchLabels: { app: 'web' } }, egress: [{ to: [{ ipBlock: { cidr: '0.0.0.0/0' } }], ports: [{ port: 443 }] }] }]);
+    expect(spec({ zone: 'range', cidr: '203.0.113.0/24' }, at('public'), [])).toEqual([{ podSelector: {}, policyTypes: ['Ingress'], ingress: [{ from: [{ ipBlock: { cidr: '203.0.113.0/24' } }] }] }]);
+    expect(spec({ zone: 'any' }, at('public', 'web'), [{ protocol: 'UDP', port: '' }])).toMatchObject([{ ingress: [{ from: [{ namespaceSelector: {} }], ports: [{ protocol: 'UDP' }] }] }]);
+    expect(() => spec({ zone: 'range', cidr: '203.0.113.0' }, at('public'))).toThrow('203.0.113.0/24');
+    expect(() => spec({ zone: 'any' }, { zone: 'internet' })).toThrow('one side');
+  });
+
+  it('edits a rule in place, and keeps what was not touched', () => {
+    const c = cluster([egress]);
+    const peers = peersIn(c, egress, 'Egress', 1);
+    const ports = portsIn(egress, 'Egress', 1);
+    expect(peers.map(p => p.pick)).toEqual([at('public', 'web')]);
+    expect(peersIn(c, egress, 'Egress', 0)[0].pick).toEqual({ zone: 'internet' });
+    expect(planEdit(c, egress, 'Egress', 1, peers, ports)).toEqual([]);
+    const [x] = planEdit(c, egress, 'Egress', 1, [...peers, { pick: at('headlamp', 'headlamp') }], [...ports, ...tcp(4466)]);
+    expect(x.patch).toMatchObject([{ op: 'replace', path: '/spec/egress/1' }]);
+    expect(x.after.spec.egress[1].to[0]).toBe(egress.spec && (egress.spec as any).egress[1].to[0]);
+    expect(text(x, '-')).toEqual([]);
+    expect(isBlocked(path(after(c, [x])))).toBe(false);
+  });
+
+  it('reads ports as people write them', () => {
+    expect(['80', 'udp 53', '8000-8100', 'TCP http', 'UDP any'].map(x => portText(parsePort(x)!))).toEqual(['TCP 80', 'UDP 53', 'TCP 8000-8100', 'TCP http', 'UDP any']);
+    for (const x of ['', '0', '70000', '90-80', 'a b', 'http://x']) expect(parsePort(x)).toBeNull();
   });
 });
 
@@ -171,10 +259,18 @@ describe('blocking other namespaces', () => {
 
   it('removes one rule, and tells what that closes', () => {
     const c = cluster([egress]);
-    const x = withoutRule(egress, 'Egress', 1);
+    const x = withoutRule(c, egress, 'Egress', 1);
     expect(x.patch).toEqual([{ op: 'remove', path: '/spec/egress/1' }]);
     expect(text(x, '+')).toEqual([]);
     expect(effect(c, [x], pathsOf(c, hosts, on)).closed.map(p => p.hostname)).toEqual(['web.example.org', 'www.example.org']);
+  });
+
+  it('deletes a policy made here with its last rule, but not when that would open its pods', () => {
+    const closed = cluster([policy('public', 'default-deny', { podSelector: {}, policyTypes: ['Ingress'] })]);
+    const made = after(closed, planAllow(closed, path(closed, url('web', 'public'))));
+    const mine = made.netpols.find(p => p.metadata.name.startsWith('allow-'));
+    expect(withoutRule(made, mine, 'Ingress', 0).kind).toBe('delete');
+    expect(withoutRule({ ...made, netpols: [mine] }, mine, 'Ingress', 0).kind).toBe('change');
   });
 
   it("removes the installer's policies default-deny first, and leaves one alone that did not come with them", () => {

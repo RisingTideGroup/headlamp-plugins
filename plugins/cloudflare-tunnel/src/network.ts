@@ -67,10 +67,15 @@ export interface Workload {
   namespace: string;
   name: string;
   labels: Record<string, string>;
+  /** Its named ports. */
   ports: Record<string, number>;
+  /** Every port it says it listens on. */
+  listens: { protocol: string; port: number; name?: string }[];
   ips: string[];
   /** On the node's own network, where network policies do not apply. */
   host: boolean;
+  /** Not pods at all, but these addresses outside the cluster. */
+  address?: string;
 }
 
 const known = new WeakMap<Cluster, Workload[]>();
@@ -80,8 +85,8 @@ export function workloads(c: Cluster): Workload[] {
   const all = new Map<string, Workload>();
   const add = (namespace: string, name: string, labels: Record<string, string>, spec: any, ip?: string) => {
     const key = JSON.stringify([namespace, name, Object.entries(labels).sort()]);
-    const ports = ((spec?.containers ?? []) as any[]).flatMap(x => x.ports ?? []).filter(p => p.name);
-    const w: Workload = all.get(key) ?? { namespace, name, labels, ports: Object.fromEntries(ports.map(p => [p.name, p.containerPort])), ips: [], host: !!spec?.hostNetwork };
+    const listens = ((spec?.containers ?? []) as any[]).flatMap(x => x.ports ?? []).map(p => ({ protocol: p.protocol ?? 'TCP', port: p.containerPort, ...(p.name ? { name: p.name } : {}) }));
+    const w: Workload = all.get(key) ?? { namespace, name, labels, ports: Object.fromEntries(listens.filter(p => p.name).map(p => [p.name, p.port])), listens, ips: [], host: !!spec?.hostNetwork };
     if (ip) w.ips.push(ip);
     all.set(key, w);
   };
@@ -121,6 +126,8 @@ function selects(selector: any, labels: Record<string, string>): boolean {
 }
 const everything = (selector: any) => !Object.keys(selector?.matchLabels ?? {}).length && !(selector?.matchExpressions ?? []).length;
 
+const types = (p: any): Direction[] => p.spec?.policyTypes ?? ['Ingress', ...(p.spec?.egress ? ['Egress'] : [])];
+
 /** The policies that limit this direction for these pods. None: nothing is limited. */
 const limiting = (c: Cluster, d: Direction, w: Workload) =>
   w.host
@@ -128,10 +135,11 @@ const limiting = (c: Cluster, d: Direction, w: Workload) =>
     : c.netpols.filter(
         p =>
           p.metadata.namespace === w.namespace &&
-          (p.spec?.policyTypes ?? ['Ingress', ...(p.spec?.egress ? ['Egress'] : [])]).includes(d) &&
+          types(p).includes(d) &&
           selects(p.spec?.podSelector, w.labels)
       );
 
+const EVERYWHERE = '0.0.0.0/0';
 const ipv4 = (ip: string) => ip.split('.').reduce((n, x) => n * 256 + Number(x), 0);
 function inRange(ip: string, cidr: string): boolean {
   const [base, bits] = cidr.split('/');
@@ -141,6 +149,14 @@ function inRange(ip: string, cidr: string): boolean {
 }
 
 function peerIs(c: Cluster, peer: any, of: string, w: Workload): boolean {
+  if (w.address) {
+    if (!peer.ipBlock) return false;
+    const [ip, bits] = w.address.split('/');
+    const [, theirs] = peer.ipBlock.cidr.split('/');
+    // The private ranges that a rule for the internet leaves out are not the internet.
+    const left = w.address === EVERYWHERE ? [] : ((peer.ipBlock.except ?? []) as string[]);
+    return Number(theirs) <= Number(bits) && inRange(ip, peer.ipBlock.cidr) && !left.some(x => inRange(ip, x));
+  }
   if (peer.ipBlock) {
     // Cilium never matches a pod by address; others do.
     const { cidr, except = [] } = peer.ipBlock;
@@ -150,9 +166,10 @@ function peerIs(c: Cluster, peer: any, of: string, w: Workload): boolean {
   return inNamespace && selects(peer.podSelector, w.labels);
 }
 
-/** `port` is the pod's, not the Service's; undefined (not known) counts as allowed. */
-function portIs(rule: any, to: Workload, port: number | undefined, protocol: string): boolean {
+/** `port` is the pod's, not the Service's; undefined (not known) counts as allowed, null is every port. */
+function portIs(rule: any, to: Workload, port: number | undefined | null, protocol: string): boolean {
   const ports = (rule.ports ?? []) as any[];
+  if (port === null) return !ports.length;
   return (
     !ports.length ||
     ports.some(p => {
@@ -165,13 +182,13 @@ function portIs(rule: any, to: Workload, port: number | undefined, protocol: str
 }
 
 /** The policies that stop this, on each side; both empty: it gets through. */
-function stoppedBy(c: Cluster, from: Workload, to: Workload, port: number | undefined, protocol = 'TCP'): { egress: any[]; ingress: any[] } {
+function stoppedBy(c: Cluster, from: Workload, to: Workload, port: number | undefined | null, protocol = 'TCP'): { egress: any[]; ingress: any[] } {
   const side = (d: Direction, own: Workload, other: Workload) => {
     const here = limiting(c, d, own);
     const open = here.some(p => rulesOf(p, d).some(rule => portIs(rule, to, port, protocol) && (!peersOf(rule, d).length || peersOf(rule, d).some(x => peerIs(c, x, own.namespace, other)))));
     return open ? [] : here;
   };
-  return { egress: side('Egress', from, to), ingress: from.host ? [] : side('Ingress', to, from) };
+  return { egress: side('Egress', from, to), ingress: from.host && !from.address ? [] : side('Ingress', to, from) };
 }
 
 // --- from a tunnel to an app ---------------------------------------------------------------------
@@ -199,7 +216,7 @@ function ends(c: Cluster, service: string, from: { namespace: string; name: stri
   if (!m || !svc?.spec?.selector || !dep) return null;
   const selector = { matchLabels: svc.spec.selector as Record<string, string> };
   const pods = workloads(c).filter(w => w.namespace === m[2] && selects(selector, w.labels));
-  const apps = pods.length ? pods : [{ namespace: m[2], name: m[1], labels: selector.matchLabels, ports: {}, ips: [], host: false }];
+  const apps = pods.length ? pods : [{ namespace: m[2], name: m[1], labels: selector.matchLabels, ports: {}, listens: [], ips: [], host: false }];
   const port = Number(m[3]);
   const target = svc.spec.clusterIP === 'None' ? port : ((svc.spec.ports ?? []) as any[]).find(p => p.port === port)?.targetPort ?? port;
   const tunnel = workloads(c).filter(w => w.namespace === from.namespace && selects(dep.spec?.selector, w.labels));
@@ -217,9 +234,22 @@ export function pathOf(c: Cluster, hostname: string, service: string, from: { na
     to,
     egress: union(stops.map(s => s.egress)),
     ingress: union(stops.map(s => s.ingress)),
-    unsure: to ? c.cilium.filter(p => !isInstallers(p) && [from.namespace, to.namespace, undefined].includes(p.metadata.namespace)).map(p => p.metadata.name) : [],
+    unsure: to ? c.cilium.filter(p => !isInstallers(p) && !onlyOutside(p) && [from.namespace, to.namespace, undefined].includes(p.metadata.namespace)).map(p => p.metadata.name) : [],
   };
 }
+/** A Cilium policy that only forbids addresses, and leaves the rest as it was. In Cilium an address never means a pod. */
+function onlyOutside(p: any): boolean {
+  return [p.spec, ...(p.specs ?? [])].filter(Boolean).every(
+    (x: any) =>
+      !x.ingress?.length &&
+      !x.egress?.length &&
+      !x.ingressDeny?.length &&
+      x.enableDefaultDeny?.egress === false &&
+      ((x.egressDeny ?? []) as any[]).every(r => Object.keys(r).every(k => ['toCIDR', 'toCIDRSet', 'toPorts'].includes(k)))
+  ) && !!(p.spec || p.specs?.length);
+}
+/** Cilium policies that could make the tables wrong. */
+export const unchecked = (c: Cluster) => c.cilium.filter(p => !isInstallers(p) && !onlyOutside(p));
 export const isBlocked = (p: Path) => p.egress.length + p.ingress.length > 0;
 
 const serving = (connectors: Connector[], tunnel: string) => connectors.filter(x => x.tunnelId === tunnel && x.replicas > 0);
@@ -236,7 +266,7 @@ export function networkNote(service: string, tunnel: string, connectors: Connect
   return `The cloudflared in ${[...new Set(blocked.map(p => p.from.namespace))].join(' and ')} is blocked from it by ${names.join(', ')}, so it probably loads forever. Allow it under Network policies.`;
 }
 
-// --- a namespace in words ------------------------------------------------------------------------
+// --- a namespace as a rule table ------------------------------------------------------------------
 
 function selectorText(s: any): string {
   return [
@@ -244,60 +274,155 @@ function selectorText(s: any): string {
     ...((s?.matchExpressions ?? []) as any[]).map(e => (e.values?.length ? `${e.key} ${e.operator === 'NotIn' ? 'not in' : 'in'} (${e.values.join(', ')})` : `${e.operator === 'Exists' ? 'with' : 'without'} ${e.key}`)),
   ].join(', ');
 }
-function peerText(peer: any): string {
-  if (peer.ipBlock) {
-    const all = ['0.0.0.0/0', '::/0'].includes(peer.ipBlock.cidr);
-    return all ? (peer.ipBlock.except?.length ? 'the internet' : 'any address') : peer.ipBlock.cidr;
-  }
-  const s = peer.namespaceSelector;
-  const names: string[] | null = !s
-    ? null
-    : s.matchLabels?.[NS_NAME] && selectorText(s) === `${NS_NAME}=${s.matchLabels[NS_NAME]}`
-    ? [s.matchLabels[NS_NAME]]
-    : !Object.keys(s.matchLabels ?? {}).length && s.matchExpressions?.length === 1 && s.matchExpressions[0].key === NS_NAME && s.matchExpressions[0].operator === 'In'
-    ? s.matchExpressions[0].values
-    : null;
-  const where = !s ? 'this namespace' : names ? names.join(', ') : everything(s) ? 'every namespace' : `namespaces with ${selectorText(s)}`;
-  return everything(peer.podSelector) ? where : `${where} (pods ${selectorText(peer.podSelector)})`;
-}
-const portsText = (rule: any) =>
-  ((rule.ports ?? []) as any[]).map(p => `${(p.protocol ?? 'TCP') === 'TCP' ? '' : `${p.protocol} `}${p.port ?? 'any port'}${p.endPort ? `–${p.endPort}` : ''}`).join(', ');
 
-export interface RuleText {
-  policy: any;
-  /** Its place in the policy; null: the policy has no rule, so it lets nothing through. */
-  index: number | null;
-  pods: string;
-  peers: string;
-  ports: string;
+/** One end of a rule, by the names of the apps it means now. */
+export interface End {
+  app: string;
+  /** Not set: the app that the policy is about, or something outside the cluster. */
+  namespace?: string;
+  /** What the policy itself says, where that is more than the names. */
+  selector: string;
 }
-export interface Access {
-  /** Workloads that no policy limits. */
-  open: string[];
-  limited: string[];
-  /** Is there a pod, or could one come, that nothing limits? */
-  anything: boolean;
-  rules: RuleText[];
+
+const distinct = (l: string[]) => [...new Set(l)];
+
+function podsEnd(selector: any, here: Workload[]): string {
+  if (everything(selector)) return 'all apps';
+  const names = distinct(here.filter(w => selects(selector, w.labels)).map(w => w.name));
+  return names.join(', ') || `no app now (${selectorText(selector)})`;
 }
-export function accessOf(c: Cluster, namespace: string, d: Direction): Access {
-  const here = workloads(c).filter(w => w.namespace === namespace);
-  const names = (l: Workload[]) => [...new Set(l.map(w => w.name))];
-  const policies = c.netpols.filter(p => p.metadata.namespace === namespace && (p.spec?.policyTypes ?? ['Ingress', ...(p.spec?.egress ? ['Egress'] : [])]).includes(d));
-  const open = names(here.filter(w => !limiting(c, d, w).length));
+
+function peerEnd(c: Cluster, peer: any, of: string): End {
+  if (peer.ipBlock) {
+    const { cidr, except } = peer.ipBlock;
+    const all = ['0.0.0.0/0', '::/0'].includes(cidr);
+    return { app: all ? (except?.length ? 'the internet' : 'any address') : cidr, selector: except?.length ? `${cidr} except ${except.join(', ')}` : cidr };
+  }
+  const selector = [peer.namespaceSelector && !everything(peer.namespaceSelector) && `namespace: ${selectorText(peer.namespaceSelector)}`, !everything(peer.podSelector) && `pods: ${selectorText(peer.podSelector)}`]
+    .filter(Boolean)
+    .join('; ');
+  const all = workloads(c);
+  if (!peer.namespaceSelector) return { app: podsEnd(peer.podSelector, all.filter(w => w.namespace === of)), namespace: 'this namespace', selector };
+  if (everything(peer.namespaceSelector)) return { app: podsEnd(peer.podSelector, all), namespace: 'any namespace', selector };
+  const names = Object.keys(c.namespaces).filter(n => selects(peer.namespaceSelector, { [NS_NAME]: n, ...c.namespaces[n] }));
   return {
-    open,
-    anything: open.length > 0 || (!here.length && !policies.some(p => everything(p.spec?.podSelector))),
-    limited: names(here.filter(w => limiting(c, d, w).length)),
-    // What lets something through first, then what only closes.
-    rules: [...policies].sort((a, b) => Number(!rulesOf(a, d).length) - Number(!rulesOf(b, d).length)).flatMap((policy): RuleText[] => {
-      const pods = everything(policy.spec?.podSelector) ? 'all pods' : selectorText(policy.spec.podSelector);
-      const rules = rulesOf(policy, d);
-      return rules.length
-        ? rules.map((rule, index) => ({ policy, index, pods, peers: peersOf(rule, d).map(peerText).join('; ') || 'anything', ports: portsText(rule) }))
-        : [{ policy, index: null, pods, peers: 'nothing', ports: '' }];
-    }),
+    app: podsEnd(peer.podSelector, all.filter(w => names.includes(w.namespace))),
+    namespace: names.join(', ') || `no namespace now (${selectorText(peer.namespaceSelector)})`,
+    selector,
   };
 }
+
+/** TCP and UDP of one port together. */
+function portsText(rule: any): string {
+  const by = new Map<string, string[]>();
+  for (const p of (rule?.ports ?? []) as any[]) {
+    const port = p.port === undefined ? 'any' : `${p.port}${p.endPort ? `–${p.endPort}` : ''}`;
+    by.set(port, [...(by.get(port) ?? []), p.protocol ?? 'TCP']);
+  }
+  return [...by].map(([port, protocols]) => `${distinct(protocols).sort().join('/')} ${port}`).join(', ') || 'any';
+}
+
+/** What the filters and the form call everything outside the cluster. */
+export const INTERNET_ZONE = 'Internet';
+
+export interface Row {
+  direction: Direction;
+  action: 'Allow' | 'Block';
+  from: End[];
+  to: End[];
+  ports: string;
+  /** None: this is how it is without a policy. */
+  policies: any[];
+  /** The rule's place in its policy, if the row is one. */
+  index: number | null;
+  /** Apps at the other end whose own policies still stop this; `all`: every one, so the rule alone opens nothing. */
+  otherSide: { all: boolean; apps: { namespace: string; name: string }[]; policies: any[] } | null;
+  /** The namespaces at either end, and INTERNET; null: any. */
+  zones: { from: string[] | null; to: string[] | null };
+}
+
+/** A connection inside the cluster needs the policies of both its ends. */
+function otherSide(c: Cluster, policy: any, d: Direction, rule: any): Row['otherSide'] {
+  const all = workloads(c);
+  const own = all.filter(w => w.namespace === policy.metadata.namespace && limiting(c, d, w).includes(policy));
+  const peers = all.filter(w => !peersOf(rule, d).length || peersOf(rule, d).some(x => peerIs(c, x, policy.metadata.namespace, w)));
+  // Without a port: one that gets through is enough, so look at those the app says it listens on.
+  const portsFor = (to: Workload): any[] => (rule.ports?.length ? rule.ports : to.listens.length ? to.listens : [{}]);
+  const stopped = new Map<string, any[]>();
+  let open = false;
+  for (const peer of peers) {
+    for (const w of own) {
+      const [from, to] = d === 'Ingress' ? [peer, w] : [w, peer];
+      const by = portsFor(to).map(p => stoppedBy(c, from, to, typeof p.port === 'string' ? to.ports[p.port] : p.port ?? null, p.protocol ?? 'TCP')[d === 'Ingress' ? 'egress' : 'ingress']);
+      const key = `${peer.namespace}/${peer.name}`;
+      if (by.every(l => l.length)) stopped.set(key, union([stopped.get(key) ?? [], ...by]));
+      else open = true;
+    }
+  }
+  // An address is outside the cluster, so it has no policies.
+  const outside = !peersOf(rule, d).length || peersOf(rule, d).some(x => x.ipBlock);
+  return stopped.size ? { all: !open && !outside, apps: [...stopped.keys()].map(k => ({ namespace: k.split('/')[0], name: k.split('/')[1] })), policies: union([...stopped.values()]) } : null;
+}
+
+/**
+ * What a namespace lets in or out, as a firewall would list it. Policies have no order and no deny
+ * rules: every rule is an Allow, and a pod that any policy covers loses the rest. That rest is the
+ * Block row at the end; for pods that no policy covers it is an Allow row.
+ */
+export function rowsOf(c: Cluster, namespace: string, d: Direction): Row[] {
+  const here = workloads(c).filter(w => w.namespace === namespace);
+  const policies = c.netpols.filter(p => p.metadata.namespace === namespace && types(p).includes(d));
+  const row = (action: Row['action'], own: End, peers: End[], rest: Partial<Row>): Row => ({
+    direction: d,
+    action,
+    from: d === 'Ingress' ? peers : [own],
+    to: d === 'Ingress' ? [own] : peers,
+    ports: 'any',
+    policies: [],
+    index: null,
+    otherSide: null,
+    zones: d === 'Ingress' ? { from: null, to: [namespace] } : { from: [namespace], to: null },
+    ...rest,
+  });
+  const zoneOf = (x: any): string[] | null =>
+    x.ipBlock
+      ? [INTERNET_ZONE]
+      : !x.namespaceSelector
+      ? [namespace]
+      : everything(x.namespaceSelector)
+      ? null
+      : Object.keys(c.namespaces).filter(n => selects(x.namespaceSelector, { [NS_NAME]: n, ...c.namespaces[n] }));
+  const rules = policies.flatMap(policy =>
+    rulesOf(policy, d).map((rule, index) => {
+      const selector = policy.spec?.podSelector;
+      const peers = peersOf(rule, d).map(x => peerEnd(c, x, namespace));
+      const zones = peersOf(rule, d).map(zoneOf);
+      const other = !zones.length || zones.includes(null) ? null : zones.flatMap(z => z!);
+      return row('Allow', { app: podsEnd(selector, here), selector: everything(selector) ? '' : `pods: ${selectorText(selector)}` }, peers.length ? peers : [{ app: 'anything', selector: '' }], {
+        ports: portsText(rule),
+        policies: [policy],
+        index,
+        otherSide: otherSide(c, policy, d, rule),
+        zones: d === 'Ingress' ? { from: other, to: [namespace] } : { from: [namespace], to: other },
+      });
+    })
+  );
+  const wide = policies.filter(p => everything(p.spec?.podSelector));
+  const covered = here.filter(w => limiting(c, d, w).length);
+  const free = here.filter(w => !limiting(c, d, w).length);
+  const some = (l: Workload[], all: boolean): End => ({ app: all ? 'all apps' : distinct(l.map(w => w.name)).join(', '), selector: '' });
+  const rest: Row[] = [];
+  if (free.length || (!here.length && !wide.length)) rest.push(row('Allow', some(free, !covered.length), [{ app: 'anything', selector: '' }], {}));
+  if (covered.length || wide.length) {
+    // The ones that only close say it best.
+    const by = wide.length ? wide : union(covered.map(w => limiting(c, d, w)));
+    const closing = by.filter(p => !rulesOf(p, d).length);
+    rest.push(row('Block', some(covered, !free.length), [{ app: rules.length ? 'anything else' : 'anything', selector: '' }], { policies: closing.length ? closing : by }));
+  }
+  return [...rules, ...rest];
+}
+/** Is there a pod, or could one come, that anything can connect to? */
+export const isOpen = (c: Cluster, namespace: string) => rowsOf(c, namespace, 'Ingress').some(r => r.action === 'Allow' && !r.policies.length);
 
 /** Something that deploys a policy again would undo a change made here. */
 export function deployedBy(p: any): string {
@@ -322,11 +447,15 @@ export interface Change {
 }
 const nameOfPolicy = (x: Change) => (x.after ?? x.before).metadata;
 
+const policyName = (name: string) => name.toLowerCase().replace(/[^a-z0-9.-]+/g, '-').slice(0, 200).replace(/[^a-z0-9]+$/, '');
+/** "The internet" is every address minus the private ranges: never a pod, a node or cloud metadata. */
+const INTERNET = { ipBlock: { cidr: EVERYWHERE, except: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16'] } };
+
 function newPolicy(namespace: string, name: string, podSelector: unknown, d: Direction, rules: unknown[]) {
   return {
     apiVersion: 'networking.k8s.io/v1',
     kind: 'NetworkPolicy',
-    metadata: { name: name.slice(0, 200).replace(/[^a-z0-9]+$/, ''), namespace, labels: { [MANAGED_BY]: PLUGIN } },
+    metadata: { name, namespace, labels: { [MANAGED_BY]: PLUGIN } },
     spec: { podSelector, policyTypes: [d], [KEYS[d][0]]: rules },
   };
 }
@@ -343,58 +472,224 @@ function withRules(policy: any, d: Direction, add: any[]): Change {
   };
 }
 
-export function withoutRule(policy: any, d: Direction, index: number): Change {
+/** Take one rule away. A policy made here for that rule goes with it, unless its pods would then be open to everything. */
+export function withoutRule(c: Cluster, policy: any, d: Direction, index: number): Change {
   const key = KEYS[d][0];
+  const left = rulesOf(policy, d).filter((_, i) => i !== index);
+  if (!left.length && isOurs(policy) && policy.metadata.name.startsWith('allow-')) {
+    const next = { ...c, netpols: c.netpols.filter(p => p !== policy) };
+    const pods = workloads(next).filter(w => w.namespace === policy.metadata.namespace && selects(policy.spec.podSelector, w.labels));
+    if (pods.length && pods.every(w => limiting(next, d, w).length)) return { kind: 'delete', before: policy, after: null, why: 'It was made here for this rule alone.' };
+  }
   return {
     kind: 'change',
     before: policy,
-    after: { ...policy, spec: { ...policy.spec, [key]: rulesOf(policy, d).filter((_, i) => i !== index) } },
+    after: { ...policy, spec: { ...policy.spec, [key]: left } },
     patch: [{ op: 'remove', path: `/spec/${key}/${index}` }],
     why: '',
   };
 }
 
+/** One end of a rule as the form has it. */
+export type Pick =
+  | { zone: 'namespace'; namespace: string; app: string /* '' is all of them */ }
+  | { zone: 'any' } // every namespace
+  | { zone: 'internet' }
+  | { zone: 'range'; cidr: string }
+  | { zone: 'as-is'; end: End }; // what the policy says, where the form has no words for it
+export interface Port {
+  protocol: string;
+  /** '' is every port of that protocol. */
+  port: number | string;
+  endPort?: number;
+}
+
+/** "80", "UDP 53", "8000-8100", "TCP http", "UDP any"; null if it is none of these. */
+export function parsePort(text: string): Port | null {
+  const m = /^(?:(tcp|udp|sctp)\s+)?(?:(\d{1,5})(?:\s*[-–]\s*(\d{1,5}))?|([a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?))$/i.exec(text.trim());
+  if (!m) return null;
+  const protocol = (m[1] ?? 'TCP').toUpperCase();
+  if (m[4] && /^any$/i.test(m[4])) return { protocol, port: '' };
+  if (m[4]) return /[a-z]/i.test(m[4]) ? { protocol, port: m[4].toLowerCase() } : null;
+  const [port, endPort] = [Number(m[2]), m[3] ? Number(m[3]) : undefined];
+  if (port < 1 || port > 65535 || (endPort !== undefined && (endPort < port || endPort > 65535))) return null;
+  return { protocol, port, ...(endPort ? { endPort } : {}) };
+}
+export const portText = (p: Port) => `${p.protocol} ${p.port === '' ? 'any' : p.port}${p.endPort ? `-${p.endPort}` : ''}`;
+export const isRange = (cidr: string) => {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(cidr);
+  return !!m && m.slice(1, 5).every(x => Number(x) < 256) && Number(m[5]) <= 32;
+};
+
+interface Side {
+  /** Where its policies are; null: nowhere, or in every namespace. */
+  namespace: string | null;
+  pods: Workload[];
+  selector: any;
+  peer: any;
+  /** For the name of a policy. */
+  name: string;
+}
+const nsPeer = (namespace: string, selector: any) => ({ namespaceSelector: { matchLabels: { [NS_NAME]: namespace } }, ...(everything(selector) ? {} : { podSelector: selector }) });
+/** Labels that change with every release, or differ from pod to pod. */
+const PASSING = ['pod-template-hash', 'controller-revision-hash', 'pod-template-generation', 'statefulset.kubernetes.io/pod-name', 'apps.kubernetes.io/pod-index', 'batch.kubernetes.io/controller-uid', 'controller-uid', 'batch.kubernetes.io/job-name', 'job-name'];
+
+function selectorOf(c: Cluster, namespace: string, app: string): any {
+  const d = c.deployments.find(x => x.metadata.namespace === namespace && x.metadata.name === app);
+  if (d?.spec?.selector && !everything(d.spec.selector)) return d.spec.selector;
+  const all = workloads(c).filter(w => w.namespace === namespace && w.name === app);
+  // What its pods have in common.
+  const labels = Object.entries(all[0]?.labels ?? {}).filter(([k, v]) => !PASSING.includes(k) && all.every(w => w.labels[k] === v));
+  if (!labels.length) throw new Error(`The pods of ${app} have no label of their own, so a policy can't name them.`);
+  return { matchLabels: Object.fromEntries(labels) };
+}
+const address = (cidr: string): Workload => ({ namespace: '', name: cidr, labels: {}, ports: {}, listens: [], ips: [], host: true, address: cidr });
+
+function sideOf(c: Cluster, x: Pick): Side {
+  switch (x.zone) {
+    case 'namespace': {
+      const selector = x.app ? selectorOf(c, x.namespace, x.app) : {};
+      return { namespace: x.namespace, pods: workloads(c).filter(w => w.namespace === x.namespace && selects(selector, w.labels)), selector, peer: nsPeer(x.namespace, selector), name: x.app || 'all' };
+    }
+    case 'any':
+      return { namespace: null, pods: workloads(c), selector: null, peer: { namespaceSelector: {} }, name: 'any-namespace' };
+    case 'internet':
+      return { namespace: null, pods: [address(EVERYWHERE)], selector: null, peer: INTERNET, name: 'internet' };
+    case 'range':
+      if (!isRange(x.cidr)) throw new Error('Write the addresses like 203.0.113.0/24, or 203.0.113.7/32 for one.');
+      return { namespace: null, pods: [address(x.cidr)], selector: null, peer: { ipBlock: { cidr: x.cidr } }, name: `address-${x.cidr.replace(/[^0-9]+/g, '-')}` };
+    default:
+      throw new Error('Choose both ends.');
+  }
+}
+
+const portsOf = (ports: Port[]) => (ports.length ? { ports: ports.map(p => (p.port === '' ? { protocol: p.protocol } : p)) } : {});
+
 /**
- * Let one cloudflared reach one app. The rule goes into the policy that blocks it, if that policy is
- * about those pods alone. In a wider one it would open the same way for other pods, so then it is a
- * policy of its own: policies add up, so that one cannot undo what another allows.
+ * Open one way, on each side where something blocks it now. The rule goes into the policy that
+ * blocks it, if that policy is about those pods alone. In a wider one it would open the same way for
+ * other pods, so then it is a policy of its own: policies add up, so the two cannot conflict.
  */
-export function planAllow(c: Cluster, p: Path): Change[] {
-  const e = ends(c, p.service, p.from);
-  if (!e || !p.to) return [];
-  const ports = [...new Set(e.apps.map(e.portOf))].filter(x => x !== undefined).map(port => ({ protocol: 'TCP', port }));
-  const place = (d: Direction, blocking: any[], pods: Workload[], podSelector: unknown, name: string, rules: any[]): Change => {
+function open(c: Cluster, from: Side, to: Side, ports: Port[], more: any[] = []): Change[] {
+  const checks = (w: Workload): { port: number | undefined | null; protocol: string }[] =>
+    ports.length
+      ? ports.flatMap(p => [p.port, p.endPort].filter(x => x !== undefined).map(x => ({ port: x === '' ? null : typeof x === 'string' ? w.ports[x] : x, protocol: p.protocol })))
+      : [{ port: null, protocol: 'TCP' }];
+  const stops = from.pods.flatMap(a => to.pods.flatMap(b => checks(b).map(x => stoppedBy(c, a, b, x.port, x.protocol))));
+  const place = (d: Direction, blocking: any[], own: Side, name: string, rules: any[]): Change => {
+    const wide = everything(own.selector);
     const about = blocking
-      .filter(x => !everything(x.spec?.podSelector))
-      .filter(x => workloads(c).every(w => w.namespace !== x.metadata.namespace || !selects(x.spec.podSelector, w.labels) || pods.includes(w)))
+      // One that only closes, or that this page switches on and off, stays as it is.
+      .filter(x => (wide ? everything(x.spec?.podSelector) && rulesOf(x, d).length > 0 && !isBlock(x) : !everything(x.spec?.podSelector)))
+      .filter(x => wide || workloads(c).every(w => w.namespace !== own.namespace || !selects(x.spec.podSelector, w.labels) || own.pods.includes(w)))
       .sort((a, b) => rulesOf(b, d).length - rulesOf(a, d).length)[0];
     if (about) return withRules(about, d, rules);
-    const namespace = pods[0].namespace;
-    const existing = c.netpols.find(x => x.metadata.namespace === namespace && x.metadata.name === name);
+    const existing = c.netpols.find(x => x.metadata.namespace === own.namespace && x.metadata.name === name);
     if (existing) return { ...withRules(existing, d, rules), why: 'It was made here for this app.' };
     return {
       kind: 'create',
       before: null,
-      after: newPolicy(namespace, name, podSelector, d, rules),
-      why: `${blocking.map(x => x.metadata.name).join(', ')} covers other pods too: a rule there would open this for them as well.`,
+      after: newPolicy(own.namespace!, name, own.selector, d, rules),
+      why: wide ? '' : `${blocking.map(x => x.metadata.name).join(', ')} covers other pods too: a rule there would open this for them as well.`,
     };
   };
   const changes: Change[] = [];
-  const peer = (namespace: string, podSelector: unknown) => [{ namespaceSelector: { matchLabels: { [NS_NAME]: namespace } }, podSelector }];
-  if (p.egress.length) {
-    const rules: any[] = [{ to: peer(p.to.namespace, e.selector), ...(ports.length ? { ports } : {}) }];
-    // Without DNS it could not find the app either.
-    const dns = workloads(c).filter(w => w.namespace === 'kube-system' && w.labels['k8s-app'] === 'kube-dns');
-    if (dns.length && e.tunnel.some(t => dns.every(w => stoppedBy(c, t, w, 53, 'UDP').egress.length))) {
-      rules.push({ to: peer('kube-system', { matchLabels: { 'k8s-app': 'kube-dns' } }), ports: ['UDP', 'TCP'].map(protocol => ({ protocol, port: 53 })) });
-    }
-    changes.push(place('Egress', p.egress, e.tunnel, e.dep.spec.selector, `allow-${p.from.name}-to-${p.to.namespace}-${p.to.name}`, rules));
+  const egress = union(stops.map(x => x.egress));
+  const ingress = union(stops.map(x => x.ingress));
+  if (egress.length && from.namespace) {
+    changes.push(place('Egress', egress, from, policyName(`allow-${from.name}-to-${to.namespace ? `${to.namespace}-` : ''}${to.name}`), [{ to: [to.peer], ...portsOf(ports) }, ...more]));
   }
-  if (p.ingress.length) {
-    const rules = [{ from: peer(p.from.namespace, e.dep.spec.selector), ...(ports.length ? { ports } : {}) }];
-    changes.push(place('Ingress', p.ingress, e.apps, e.selector, `allow-${p.from.namespace}-${p.from.name}-to-${p.to.name}`, rules));
+  if (ingress.length && to.namespace) {
+    changes.push(place('Ingress', ingress, to, policyName(`allow-${from.namespace ? `${from.namespace}-` : ''}${from.name}-to-${to.name}`), [{ from: [from.peer], ...portsOf(ports) }]));
   }
   return changes;
+}
+
+/** A rule from the form. Nothing to change means that nothing blocks it now. */
+export function planRule(c: Cluster, from: Pick, to: Pick, ports: Port[]): Change[] {
+  if (from.zone !== 'namespace' && to.zone !== 'namespace') throw new Error('Choose a namespace on one side at least: policies belong to one.');
+  return open(c, sideOf(c, from), sideOf(c, to), ports);
+}
+
+/** Let one cloudflared reach one app. */
+export function planAllow(c: Cluster, p: Path): Change[] {
+  const e = ends(c, p.service, p.from);
+  if (!e || !p.to) return [];
+  const ports = [...new Set(e.apps.map(e.portOf))].filter((x): x is number => x !== undefined).map(port => ({ protocol: 'TCP', port }));
+  // Without DNS it could not find the app either.
+  const dns = workloads(c).filter(w => w.namespace === 'kube-system' && w.labels['k8s-app'] === 'kube-dns');
+  const noDns = dns.length > 0 && e.tunnel.some(t => dns.every(w => stoppedBy(c, t, w, 53, 'UDP').egress.length));
+  return open(
+    c,
+    { namespace: p.from.namespace, pods: e.tunnel, selector: e.dep.spec.selector, peer: nsPeer(p.from.namespace, e.dep.spec.selector), name: p.from.name },
+    { namespace: p.to.namespace, pods: e.apps, selector: e.selector, peer: nsPeer(p.to.namespace, e.selector), name: p.to.name },
+    ports,
+    noDns ? [{ to: [nsPeer('kube-system', { matchLabels: { 'k8s-app': 'kube-dns' } })], ports: ['UDP', 'TCP'].map(protocol => ({ protocol, port: 53 })) }] : []
+  );
+}
+
+/** A rule that is open on its own side only: open the other one for the apps that still block it. */
+export function planOtherSide(c: Cluster, policy: any, d: Direction, index: number): Change[] {
+  const rule = rulesOf(policy, d)[index];
+  const { namespace } = policy.metadata;
+  const selector = policy.spec?.podSelector ?? {};
+  const pods = workloads(c).filter(w => w.namespace === namespace && selects(selector, w.labels));
+  const names = [...new Set(pods.map(w => w.name))];
+  const own: Side = { namespace, pods, selector, peer: nsPeer(namespace, selector), name: !everything(selector) && names.length === 1 ? names[0] : everything(selector) ? 'all' : policy.metadata.name };
+  const ports = portsIn(policy, d, index);
+  let changes: Change[] = [];
+  for (const app of otherSide(c, policy, d, rule)?.apps ?? []) {
+    const now = after(c, changes);
+    const other = sideOf(now, { zone: 'namespace', namespace: app.namespace, app: app.name });
+    changes = merge([...changes, ...(d === 'Ingress' ? open(now, other, own, ports) : open(now, own, other, ports))]);
+  }
+  return changes;
+}
+
+/** An end of an existing rule in the form's words. */
+function pickOf(c: Cluster, peer: any, of: string): Pick {
+  const asIs: Pick = { zone: 'as-is', end: peerEnd(c, peer, of) };
+  if (peer.ipBlock) {
+    if (peer.ipBlock.cidr === EVERYWHERE && peer.ipBlock.except?.length) return { zone: 'internet' };
+    return !peer.ipBlock.except?.length && isRange(peer.ipBlock.cidr) ? { zone: 'range', cidr: peer.ipBlock.cidr } : asIs;
+  }
+  if (peer.namespaceSelector && everything(peer.namespaceSelector)) return everything(peer.podSelector) ? { zone: 'any' } : asIs;
+  const name = peer.namespaceSelector ? peer.namespaceSelector.matchLabels?.[NS_NAME] : of;
+  if (!name || (peer.namespaceSelector && selectorText(peer.namespaceSelector) !== `${NS_NAME}=${name}`)) return asIs;
+  if (everything(peer.podSelector)) return { zone: 'namespace', namespace: name, app: '' };
+  const apps = [...new Set(workloads(c).filter(w => w.namespace === name && selects(peer.podSelector, w.labels)).map(w => w.name))];
+  return apps.length === 1 ? { zone: 'namespace', namespace: name, app: apps[0] } : asIs;
+}
+
+/** The other ends of a rule for the form, each with what the policy has: that is kept until another one is chosen. */
+export interface Peer {
+  pick: Pick;
+  raw?: any;
+}
+export const peersIn = (c: Cluster, policy: any, d: Direction, index: number): Peer[] => peersOf(rulesOf(policy, d)[index], d).map(raw => ({ raw, pick: pickOf(c, raw, policy.metadata.namespace) }));
+export const portsIn = (policy: any, d: Direction, index: number): Port[] =>
+  ((rulesOf(policy, d)[index].ports ?? []) as any[]).map(p => ({ protocol: p.protocol ?? 'TCP', port: p.port ?? '', ...(p.endPort ? { endPort: p.endPort } : {}) }));
+
+/** The same rule with other ends or ports. No peer means anything, and no port every port. */
+export function planEdit(c: Cluster, policy: any, d: Direction, index: number, peers: Peer[], ports: Port[]): Change[] {
+  const [key, side] = KEYS[d];
+  const had = rulesOf(policy, d);
+  const list = peers.map(p => p.raw ?? sideOf(c, p.pick).peer);
+  // In the order it has now, so that the preview shows only what changes.
+  const rule: any = { ...had[index], [side]: list, ...portsOf(ports) };
+  if (!list.length) delete rule[side];
+  if (!ports.length) delete rule.ports;
+  const was = { ...(had[index][side]?.length ? { [side]: had[index][side] } : {}), ...(had[index].ports?.length ? { ports: had[index].ports } : {}) };
+  if (toYaml(rule).join('\n') === toYaml(was).join('\n')) return [];
+  return [
+    {
+      kind: 'change',
+      before: policy,
+      after: { ...policy, spec: { ...policy.spec, [key]: had.map((x, i) => (i === index ? rule : x)) } },
+      patch: [{ op: 'replace', path: `/spec/${key}/${index}`, value: rule }],
+      why: '',
+    },
+  ];
 }
 
 /** The cluster as it would be. */
@@ -421,8 +716,8 @@ export function effect(c: Cluster, changes: Change[], paths: Path[]): { closed: 
 }
 
 const isOurs = (p: any) => p?.metadata?.labels?.[MANAGED_BY] === PLUGIN;
-const isBlock = (p: any) => isOurs(p) && BLOCK_POLICIES.includes(p.metadata.name);
-export const blockOf = (c: Cluster, namespace: string) => c.netpols.filter(p => p.metadata.namespace === namespace && isBlock(p));
+export const isBlock = (p: any) => isOurs(p) && BLOCK_POLICIES.includes(p.metadata.name);
+const blockOf = (c: Cluster, namespace: string) => c.netpols.filter(p => p.metadata.namespace === namespace && isBlock(p));
 
 /** Only pods of the namespace itself can connect to it, besides what other policies let in. `keep`: paths to leave open. */
 export function planBlock(c: Cluster, namespace: string, keep: Path[]): Change[] {
@@ -519,10 +814,16 @@ export function diffOf(x: Change): { sign: ' ' | '+' | '-'; text: string }[] {
   const lines = (p: any) => (p ? toYaml(x.kind === 'change' ? { spec: p.spec } : { apiVersion: p.apiVersion, kind: p.kind, metadata: { name: p.metadata.name, namespace: p.metadata.namespace, labels: p.metadata.labels }, spec: p.spec }) : []);
   const a = lines(x.before);
   const b = lines(x.after);
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let end = 0;
-  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
-  const as = (sign: ' ' | '+' | '-') => (text: string) => ({ sign, text });
-  return [...a.slice(0, start).map(as(' ')), ...a.slice(start, a.length - end).map(as('-')), ...b.slice(start, b.length - end).map(as('+')), ...a.slice(a.length - end).map(as(' '))];
+  // Longest common lines; a policy has a few dozen.
+  const common = Array.from({ length: a.length + 1 }, () => Array.from({ length: b.length + 1 }, () => 0));
+  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) common[i][j] = a[i] === b[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+  const out: ReturnType<typeof diffOf> = [];
+  for (let i = 0, j = 0; i < a.length || j < b.length; ) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      out.push({ sign: ' ', text: a[i++] });
+      j++;
+    } else if (i < a.length && (j === b.length || common[i + 1][j] >= common[i][j + 1])) out.push({ sign: '-', text: a[i++] });
+    else out.push({ sign: '+', text: b[j++] });
+  }
+  return out;
 }
