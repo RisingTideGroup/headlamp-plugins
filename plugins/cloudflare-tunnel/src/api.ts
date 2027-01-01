@@ -20,7 +20,9 @@ export const GROUP = 'tunnel.risingtidegroup.github.io';
 export const VERSION = 'v1alpha1';
 export const NAMESPACE = 'cloudflare-tunnel';
 export const MANAGER = 'cloudflare-tunnel-manager';
-export const CONNECTOR = 'cloudflared';
+/** cloudflared's Deployment. The installer uses the first name where somebody else's tunnel shares the
+ *  namespace, so it is looked up first: the other one may be theirs. */
+export const CONNECTORS = ['headlamp-cloudflared', 'cloudflared'] as const;
 export const SETTINGS_CONFIGMAP = 'cloudflare-tunnel-settings';
 export const API_SECRET = 'cloudflare-api';
 export const DEFAULT_REPLICAS = 2;
@@ -144,19 +146,28 @@ export async function saveToken(r: Request, token: string): Promise<void> {
 // --- the connector (start / stop) -----------------------------------------------------------
 
 export interface DeploymentState {
+  name: string;
   replicas: number;
   ready: number;
 }
 
 export async function getConnector(r: Request): Promise<DeploymentState> {
-  const d = await r(`/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${CONNECTOR}`);
-  return { replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
+  const get = (name: string) => r(`/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}`);
+  let name: string = CONNECTORS[0];
+  const d = await get(name).catch(e => {
+    // Any other failure must not fall through to a Deployment that may not be ours. 403: an operator
+    // whose Role names only the usual one, which the installer changes along with the name.
+    const status = (e as { status?: number })?.status;
+    if (status !== 404 && status !== 403) throw e;
+    return get((name = CONNECTORS[1]));
+  });
+  return { name, replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
 }
 
-export async function scaleConnector(r: Request, replicas: number): Promise<void> {
+export async function scaleConnector(r: Request, name: string, replicas: number): Promise<void> {
   if (!Number.isInteger(replicas) || replicas < 0 || replicas > 10) throw new Error('replicas must be 0–10');
   await r(
-    `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${CONNECTOR}/scale`,
+    `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}/scale`,
     json('PATCH', { spec: { replicas } }, 'application/merge-patch+json')
   );
 }

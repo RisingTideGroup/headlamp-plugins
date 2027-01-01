@@ -25,7 +25,7 @@ Mac or Linux, use PowerShell 7: `pwsh -File headlamp-install.ps1`.
    If the firewall is off, it offers to turn it on with those two addresses; a no leaves it off
    (Headlamp's **DO Firewall** page can turn it on later). Skipped without a token.
 3. Checks before changing the cluster: admin rights, Cilium, a ready node, nobody else's apps in
-   the namespaces `headlamp`, `cloudflare-tunnel` and `keel` (an older Keel is replaced, see below), the hostname's Cloudflare zone, and that no other
+   the namespaces `headlamp` and `keel` (an older Keel is replaced, see below), the hostname's Cloudflare zone, and that no other
    cluster has the tunnel's name.
 4. Installs, and generates Keel's webhook password.
 5. Publishes the hostname: the tunnel manager creates the tunnel and the DNS record.
@@ -89,8 +89,14 @@ kubectl label namespace keel pod-security.kubernetes.io/enforce- pod-security.ku
 Do not switch **Config** to the old tunnel instead: the hostnames already on our tunnel, Headlamp's
 own included, would show Conflict and stop working.
 
-A `cloudflared` in namespace `cloudflare-tunnel` itself stops the script: our names and network
-policies are there.
+**If namespace `cloudflare-tunnel` itself is taken**, by a tunnel or anything else, ours goes in next to it:
+as Deployment `headlamp-cloudflared` with Secret `headlamp-cloudflared-token`, network policies that
+select only our pods, and no Pod Security level on the namespace. Nothing of theirs is changed. It needs
+different names because two objects of one kind cannot share a name in a namespace: under the usual ones, ours would
+replace theirs. On such a cluster, apply newer bundles with this script, not with `kubectl apply`, and keep
+Headlamp's image as new as the script: an older Cloudflare Tunnel page stops and starts `cloudflared`, which is theirs.
+The script stops if the namespace has its own Secret `cloudflare-api`, ConfigMap
+`cloudflare-tunnel-settings` or Deployment `cloudflare-tunnel-manager`.
 
 ## Tokens
 

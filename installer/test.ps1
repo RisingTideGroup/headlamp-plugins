@@ -219,10 +219,6 @@ try {
     $null = Invoke-Kube 'create', 'deployment', 'other-app', '--image=x', '-n', 'keel'
     Refused 'other apps in our namespaces' 'y' 'Deployment other-app'
     $null = Invoke-Kube 'delete', 'deployment/other-app', '-n', 'keel'
-    $null = Invoke-Kube 'create', 'namespace', $TunnelNs
-    $null = Invoke-Kube 'create', 'deployment', 'cf', '--image=cloudflare/cloudflared:2026.1.0', '-n', $TunnelNs
-    Refused 'a tunnel in our namespace' 'y' 'only from another namespace'
-    $null = Invoke-Kube 'delete', 'deployment/cf', '-n', $TunnelNs
     $null = Invoke-Kube 'create', 'deployment', 'both', '--image=keelhq/keel:0.19.1', '--image=x', '-n', 'default'
     Refused 'a Keel that shares its pod' 'y' 'Deployment default/both runs Keel'
     $null = Invoke-Kube 'delete', 'deployment/both', '-n', 'default'
@@ -411,6 +407,65 @@ spec:
     Assert 'the next run finds nothing to replace' (-not ($script:Said -join ' ').Contains('REPLACES'))
     Same '  login kept' (Get-Login) 'hook2:second'
     Same '  apps untouched' "$(& $apps)" "$appsBefore"
+
+    # --- somebody else's tunnel in our namespace, under our names ---
+    function Remove-Namespace($Name) { # no controllers here, so its objects and finalizer have to go by hand
+        $null = Invoke-Kube 'delete', 'deployments,secrets,configmaps,services,serviceaccounts,roles,rolebindings,networkpolicies,ciliumnetworkpolicies,tunnelroutes', '--all', '-n', $Name
+        $null = Invoke-Kube 'delete', "namespace/$Name", '--wait=false'
+        $gone = Get-Object namespace $Name; $gone.spec.finalizers = @()
+        $null = Invoke-Kube 'replace', '--raw', "/api/v1/namespaces/$Name/finalize", '-f', '-' -InputText ($gone | ConvertTo-Json -Depth 10 -Compress)
+    }
+    Remove-Namespace $TunnelNs
+    $null = Invoke-Kube 'create', 'namespace', $TunnelNs
+    Objects @"
+apiVersion: v1
+kind: Secret
+metadata: { name: cloudflared-token, namespace: $TunnelNs }
+data: { token: $(Secret64 theirs) }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny, namespace: $TunnelNs }
+spec: { podSelector: {}, policyTypes: [Ingress] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cloudflared-egress, namespace: $TunnelNs }
+spec: { podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } }, policyTypes: [Egress], egress: [{}] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cloudflared, namespace: $TunnelNs }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: cloudflared } }
+    spec: { containers: [{ name: cloudflared, image: 'cloudflare/cloudflared:2026.1.0', env: [{ name: TUNNEL_TOKEN, valueFrom: { secretKeyRef: { name: cloudflared-token, key: token } } }] }] }
+"@
+    $theirs = { foreach ($o in 'deployment cloudflared', 'secret cloudflared-token', 'networkpolicy default-deny', 'networkpolicy cloudflared-egress') { $k, $n = $o -split ' '; (Get-Object $k $n $TunnelNs).metadata.resourceVersion } }
+    $theirsBefore = & $theirs
+    $null = Invoke-Kube 'create', 'secret', 'generic', 'cloudflare-api', '-n', $TunnelNs
+    Throws 'a Secret of theirs that ours would overwrite' { Run 'y' } 'secret/cloudflare-api that is not from this bundle'
+    $null = Invoke-Kube 'delete', 'secret/cloudflare-api', '-n', $TunnelNs
+    $usual = $Workloads; $Hostname = 'headlamp.example.com'
+    foreach ($turn in 'first run', 'second run') {
+        $Connector = 'cloudflared'; $Workloads = $usual # as in a new process
+        Run 'y y'
+        Assert "${turn}: installed next to their tunnel" ($script:Said[-1] -like '*Done: https://*' -and ($script:Said -join ' ') -like "*Tunnel already here: $TunnelNs/cloudflared*")
+        Same '  theirs untouched' "$(& $theirs)" "$theirsBefore"
+        if ($turn -eq 'first run') { $generation = (Get-Object deployment headlamp-cloudflared $TunnelNs).metadata.generation }
+    }
+    $d = Get-Object deployment headlamp-cloudflared $TunnelNs
+    Same '  the second run changed nothing' $d.metadata.generation $generation
+    Same '  our token has its own Secret' $d.spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name headlamp-cloudflared-token
+    Same '  which the manager writes' (@((Get-Object deployment cloudflare-tunnel-manager $TunnelNs).spec.template.spec.containers[0].env | Where-Object { $_.name -eq 'TOKEN_SECRET_NAME' })[0].value) headlamp-cloudflared-token
+    Assert '  and may write' (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs headlamp-cloudflared-token)
+    Assert '  but not theirs' (-not (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs cloudflared-token))
+    Assert '  no Pod Security level' (-not (Get-Object namespace $TunnelNs).metadata.labels.'pod-security.kubernetes.io/enforce')
+    # None of our policies may select their pods: each asks for a label that only ours have.
+    $policies = @((Get-Object networkpolicies -Namespace $TunnelNs).items | Where-Object { $_.metadata.name -like 'headlamp-*' })
+    Same '  our policies select only our pods' "$($policies.Count) $(@($policies | Where-Object { $_.spec.podSelector.matchLabels.'app.kubernetes.io/part-of' -ne 'headlamp-plugins' }).Count)" '4 0'
+    Same '  Headlamp keeps its strict namespace' (Get-Object namespace headlamp).metadata.labels.'pod-security.kubernetes.io/enforce' restricted
     Microsoft.PowerShell.Utility\Write-Host "PASS on PowerShell $($PSVersionTable.PSVersion)"
 } catch {
     Microsoft.PowerShell.Utility\Write-Host "$_`n$($_.ScriptStackTrace)"
