@@ -20,7 +20,7 @@ tunnel token.
 | **Tunnels → New tunnel** | Creates one in Cloudflare and starts a `cloudflared` for it. | ConfigMap `cloudflare-tunnel-settings`, `TUNNELS` |
 | **Differences from Cloudflare** | Per tunnel, what was added, changed or removed in Cloudflare since the manager last wrote it, and hostnames whose DNS points elsewhere. Nothing changes until a fix is picked. | manager `POST /api/fix`; `…/tunnelroutes` |
 | **Config** | The API token (written, never read) and the account. | `PATCH` Secret `cloudflare-api`; ConfigMap `cloudflare-tunnel-settings` |
-| **Network policies** (tab) | For each hostname and each `cloudflared` that serves it: does it get through to the app, and which policy blocks it. **Allow** adds that one path. For each namespace: what can connect to it, what it can connect to, and by which policy; **Remove** takes one rule away. **Block other namespaces** closes a namespace to everything but its own pods and what its policies let in, and offers to keep the hostnames that this would cut off. | `GET` pods, Deployments, Services, namespaces; `GET/POST/PATCH/DELETE …/networkpolicies` |
+| **Network policies** (tab) | For each hostname and each `cloudflared` that serves it: does it get through to the app, and which policy blocks it. **Allow** adds that one path. Below that, one table of rules like a firewall's: action, direction, from, to, port, policy, with filters. **Add rule** and **Edit** open a form that lists the cluster's namespaces, their apps and the ports these listen on. **Block other namespaces** closes a namespace to everything but its own pods and what its policies let in, and offers to keep the hostnames that this would cut off. | `GET` pods, Deployments, Services, namespaces; `GET/POST/PATCH/DELETE …/networkpolicies` |
 
 Which tunnel somebody's own `cloudflared` runs comes from its pod's log, where it says so when it
 starts. If the log no longer has that line, the page says so, and the tunnel can still be picked in
@@ -33,15 +33,20 @@ does it there, and nothing else on the page needs it. It needs `cluster-admin`.
 
 - Every change shows its YAML lines, and which hostnames it opens or cuts off, before it is sent. A
   policy that somebody changed meanwhile is not touched.
-- **Allow** adds a rule to the policy that blocks the path if that policy covers those pods alone.
-  If it covers others too, such as a `default-deny`, the rule would open the path for them as well;
-  then it makes a policy of its own. Policies only add up, so the two cannot conflict.
+- Kubernetes policies have no order and no deny rules, so each rule is an **Allow** row. **Block** is the
+  indented row below them, for what no rule allows. A rule that changes nothing, because a wider one
+  allows the same, and a **Block** that an allow-all undoes say so. A rule that the policies at its other end still stop reads **Half
+  open**; **Open fully** adds the rule that is missing there.
+- **Allow** and **Add rule** write to one policy per app that is made here, `rules-<app>`. Policies
+  only add up, so it cannot conflict with others, and redeploying those does not remove a rule added
+  here. **Edit** and **Remove** change the policy that the rule is in, whoever made it.
 - A policy that came from Helm, Argo CD, Flux or `kubectl apply` can be put back as it was by the
   next deployment. The page says so where it can tell; make the change in the source too.
 - Only Kubernetes `NetworkPolicy` is evaluated. Cilium's own kinds are named when they could change
   the answer. Services whose addresses are written by hand are left out.
 - **Remove the installer's policies** shows where an older `install.yaml`, or the isolation switches
-  this page had before, left some.
+  this page had before, left some. Rules added here go with them where they would be the last policy
+  on their pods, since they would then block everything else.
 
 ## Files
 
