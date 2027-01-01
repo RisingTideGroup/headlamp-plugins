@@ -21,6 +21,11 @@ export const TUNNEL_ID_ANNOTATION = `${GROUP}/tunnel-id`
 /** Beside it: what we last wrote to that tunnel (to another: with `-<tunnel id>`), and tunnels no longer managed. */
 const BASE_ANNOTATION = `${GROUP}/last-written`
 const PREVIOUS_ANNOTATION = `${GROUP}/previous-tunnel-ids`
+/** And the rules whose TunnelRoutes vanished all at once, by tunnel id. */
+const MISSING_ANNOTATION = `${GROUP}/missing-routes`
+
+/** Keys of rules, by tunnel id. */
+export type Missing = Record<string, string[]>
 
 export interface SecretState {
   /** The Secret exists and something else made it: not to be written. */
@@ -30,6 +35,7 @@ export interface SecretState {
   /** What was last written to each tunnel, by id. None for the primary: a manager that kept no base. */
   bases: Record<string, Base>
   previous: string[]
+  missing: Missing
 }
 
 /** Where a tunnel's token is in the Secret. */
@@ -184,13 +190,21 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
         const id = k === BASE_ANNOTATION ? primary : k.startsWith(`${BASE_ANNOTATION}-`) ? k.slice(BASE_ANNOTATION.length + 1) : null
         if (id) bases[id] = JSON.parse(v) as Base
       }
-      return { notOurs: r !== null && !madeHere(r), primary, bases, previous: (a[PREVIOUS_ANNOTATION] ?? '').split(',').filter(Boolean) }
+      return { notOurs: r !== null && !madeHere(r), primary, bases, previous: (a[PREVIOUS_ANNOTATION] ?? '').split(',').filter(Boolean), missing: JSON.parse(a[MISSING_ANNOTATION] ?? '{}') as Missing }
     },
 
     /** Record what was written to a tunnel. Only if it changed. */
     saveBase(name: string, tunnelId: string, base: Base): Promise<boolean> {
       const text = JSON.stringify(Object.fromEntries(Object.entries(base).sort(([a], [b]) => (a < b ? -1 : 1))))
       return editSecret(name, (s) => void (s.annotations[baseKey(tunnelId, bareId(s.annotations[TUNNEL_ID_ANNOTATION]))] = text))
+    },
+
+    /** Remember which rules are kept without a TunnelRoute. Only if it changed. */
+    saveMissing(name: string, missing: Missing): Promise<boolean> {
+      return editSecret(name, ({ annotations: a }) => {
+        if (Object.keys(missing).length) a[MISSING_ANNOTATION] = JSON.stringify(missing)
+        else delete a[MISSING_ANNOTATION]
+      })
     },
 
     /** Store a tunnel's token. True if it changed. `keep`: the tunnel has routes of its own (see KEPT). */

@@ -49,7 +49,7 @@ export const json = (method: string, body: unknown, type = 'application/json'): 
   headers: { 'Content-Type': type },
   body: JSON.stringify(body),
 });
-const isNotFound = (e: unknown) => (e as { status?: number })?.status === 404;
+export const isNotFound = (e: unknown) => (e as { status?: number })?.status === 404;
 
 // --- the manager ------------------------------------------------------------------------
 
@@ -101,6 +101,33 @@ export const getTunnelRoutes = (r: Request, account: string, tunnel: string): Pr
 /** Make Cloudflare match the cluster for one difference, or point one hostname's CNAME at its route's tunnel. */
 export const fix = (r: Request, what: { tunnel: string; useCluster: string } | { pointHere: string }): Promise<ManagerStatus> =>
   r(`${managerPath}/api/fix?${new URLSearchParams(what as Record<string, string>)}`, { method: 'POST' });
+
+/** Rules of a tunnel that stay in Cloudflare although their TunnelRoutes vanished. */
+export type Missing = TunnelResult['missing'][number];
+
+/** Let go of rules whose TunnelRoute is gone. A hundred at a time: they are named in the address. */
+export async function dropRules(r: Request, keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += 100) {
+    await r(`${managerPath}/api/fix?${new URLSearchParams(keys.slice(i, i + 100).map(k => ['drop', k]))}`, { method: 'POST' });
+  }
+}
+
+/** Create the TunnelRoutes of missing rules again. What is here already is skipped, so it can be repeated. */
+export async function restoreRules(r: Request, tunnel: string, missing: Missing[], zones: string[]): Promise<void> {
+  const here = await listRoutes(r);
+  const taken = here.map(x => x.name);
+  const have = new Set(here.map(keyOf));
+  const failed: string[] = [];
+  for (const { key, rule } of missing.filter(m => !have.has(m.key))) {
+    try {
+      taken.push(await createRule(r, { ...rule, hostname: rule.hostname!, tunnel }, zones, taken));
+    } catch (e) {
+      failed.push(`${key.trim()}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  await reconcileNow(r);
+  if (failed.length) throw new Error(`Not restored: ${failed.join('; ')}`);
+}
 
 // --- settings and token -----------------------------------------------------------------
 

@@ -11,6 +11,7 @@
 //   POST /api/reconcile                run a pass now (after Save), then return the status
 //   POST /api/fix?tunnel=&useCluster=<key>  a difference: make Cloudflare match the TunnelRoutes
 //   POST /api/fix?pointHere=<host>     point a hostname's CNAME at its route's tunnel
+//   POST /api/fix?drop=<key>&drop=…    remove these rules from Cloudflare although every TunnelRoute is gone
 //
 // Cloudflare is called with the token saved in Secret `cloudflare-api`; the browser never
 // sees it and api.cloudflare.com (which does not allow browser calls) is reached from here.
@@ -124,8 +125,10 @@ export function makeHandler(deps: ServerDeps) {
       case 'POST /api/fix': {
         const useCluster = url.searchParams.get('useCluster')
         const pointHere = url.searchParams.get('pointHere')
-        if ((useCluster === null) === (pointHere === null)) throw new HttpError(400, 'one of useCluster and pointHere is needed')
-        if (useCluster !== null) {
+        const drop = url.searchParams.getAll('drop')
+        if ([useCluster !== null, pointHere !== null, drop.length > 0].filter(Boolean).length !== 1) throw new HttpError(400, 'one of useCluster, pointHere and drop is needed')
+        if (drop.length) await deps.kick({ drop })
+        else if (useCluster !== null) {
           const tunnel = url.searchParams.get('tunnel') ?? deps.lastPass()?.tunnel?.id ?? ''
           if (!isTunnelId(tunnel)) throw new HttpError(400, 'tunnel must be a tunnel id')
           await deps.kick({ useCluster: { tunnel, key: useCluster } })
