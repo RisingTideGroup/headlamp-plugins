@@ -29,6 +29,15 @@ Same 'no such kubectl' (Find-Kubectl no-such-program) ''
 Same 'a program that is not kubectl' (Find-Kubectl etcd) ''
 # The real HTTP call, to a server that answers as Cloudflare does: once with an error, once well.
 function Get-Port { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $l.LocalEndpoint.Port; $l.Stop() }
+# A job counts as running before its code does, so wait for the port itself.
+function Wait-Listening($Port, $Kind) {
+    for ($i = 0; $i -lt 240; $i++) {
+        $net = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+        if (@($net."GetActive${Kind}Listeners"() | Where-Object { $_.Port -eq $Port })) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "FAILED: nothing listens on $Kind port $Port"
+}
 $web = Get-Port
 $job = Start-Job -ArgumentList $web {
     param($port)
@@ -41,8 +50,7 @@ $job = Start-Job -ArgumentList $web {
         $io.Write($out, 0, $out.Length); $io.Flush(); Start-Sleep -Milliseconds 200; $c.Close()
     }
 }
-for ($i = 0; $i -lt 40 -and $job.State -ne 'Running'; $i++) { Start-Sleep -Milliseconds 250 }
-Start-Sleep 2
+Wait-Listening $web Tcp
 $e = $null; try { & $realApi "http://127.0.0.1:$web" 'my-token' GET '/user?x=1' } catch { $e = $_.Exception }
 Same 'HTTP error' $e.Message "GET 127.0.0.1:$web/user: HTTP 403 Authentication error"
 Same 'its status' $e.Data['Status'] 403
@@ -65,8 +73,7 @@ $job = Start-Job -ArgumentList $dns {
         $null = $u.Send([byte[]]$a, $a.Length, $from)
     }
 }
-for ($i = 0; $i -lt 40 -and $job.State -ne 'Running'; $i++) { Start-Sleep -Milliseconds 250 }
-Start-Sleep 2
+Wait-Listening $dns Udp
 Same 'address from the nameserver' ((Resolve-At h.example.com 127.0.0.1 $dns).Addresses -join ' ') 192.0.2.200
 $none = Resolve-At new.example.com 127.0.0.1 $dns
 Assert 'a name it does not have yet' ($none -and -not $none.Addresses)
