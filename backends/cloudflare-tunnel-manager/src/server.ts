@@ -7,7 +7,10 @@
 //   GET  /api/accounts                 accounts the saved token can act in
 //   GET  /api/tunnels?account=<id>     that account's tunnels: status, routed hostnames, ours?
 //   GET  /api/zones?account=<id>       that account's zones the token can see
+//   GET  /api/routes?account=&tunnel=  one tunnel as it is in Cloudflare, before it is used
 //   POST /api/reconcile                run a pass now (after Save), then return the status
+//   POST /api/fix?useCluster=<key>     a difference: make Cloudflare match the TunnelRoutes
+//   POST /api/fix?pointHere=<host>     point a hostname's CNAME at this tunnel
 //
 // Cloudflare is called with the token saved in Secret `cloudflare-api`; the browser never
 // sees it and api.cloudflare.com (which does not allow browser calls) is reached from here.
@@ -15,8 +18,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CloudflareError, makeCloudflare, type Cloudflare, type Fetch } from './cloudflare.ts'
 import type { Kube } from './kube.ts'
-import { routedHostnames } from './reconcile.ts'
-import { isAccountId, parseSettings } from './settings.ts'
+import type { Difference, IngressRule, Plan } from './plan.ts'
+import { routedHostnames, type Fix } from './reconcile.ts'
+import { isAccountId, isTunnelId, parseSettings } from './settings.ts'
 
 export interface LastPass {
   at: string
@@ -25,13 +29,27 @@ export interface LastPass {
   tunnel: { id: string; name: string; status?: string } | null
   zones: string[]
   routes: number
+  /** What Cloudflare has that the TunnelRoutes don't say, and the other way round. */
+  differences: Difference[]
+  /** Hostnames still on the last tunnel until our connector joins this one. */
+  waiting: string[]
+  elsewhere: Plan['elsewhere']
+}
+
+export interface TunnelRoutes {
+  id: string
+  name: string
+  status: string
+  /** Its routes are in a file beside its cloudflared, not here. */
+  local: boolean
+  rules: IngressRule[]
 }
 
 export interface Status {
   configured: boolean
   missing: string[]
   tokenSet: boolean
-  settings: { accountId: string; tunnelId: string; tunnelName: string; zones: string[]; adopt: boolean }
+  settings: { accountId: string; tunnelId: string; tunnelName: string; zones: string[]; adopt: '' | 'keep' | 'replace' }
   lastPass: LastPass | null
 }
 
@@ -40,7 +58,7 @@ export interface ServerDeps {
   tokenSecretName: string
   lastPass: () => LastPass | null
   /** Runs a reconcile pass (waits for one already running) and resolves when done. */
-  kick: () => Promise<void>
+  kick: (fix?: Fix) => Promise<void>
   fetch?: Fetch
   cloudflare?: (cfg: { token: string; accountId: string }) => Cloudflare
 }
@@ -95,6 +113,21 @@ export function makeHandler(deps: ServerDeps) {
             hostnames: routedHostnames(await cf.getIngress(t.id).catch(() => [])),
           })),
         )
+      }
+      case 'GET /api/routes': {
+        const cf = await cfFor(account(url))
+        const id = url.searchParams.get('tunnel') ?? ''
+        if (!isTunnelId(id)) throw new HttpError(400, 'tunnel must be a tunnel id')
+        const t = await cf.getTunnel(id)
+        const out: TunnelRoutes = { id: t.id, name: t.name, status: t.status ?? '', local: t.config_src === 'local', rules: await cf.getIngress(id) }
+        return out
+      }
+      case 'POST /api/fix': {
+        const useCluster = url.searchParams.get('useCluster')
+        const pointHere = url.searchParams.get('pointHere')
+        if ((useCluster === null) === (pointHere === null)) throw new HttpError(400, 'one of useCluster and pointHere is needed')
+        await deps.kick(useCluster !== null ? { useCluster } : { pointHere: pointHere! })
+        return status(deps)
       }
       case 'POST /api/reconcile':
         await deps.kick()

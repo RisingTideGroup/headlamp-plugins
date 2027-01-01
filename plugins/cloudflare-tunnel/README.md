@@ -15,12 +15,18 @@ call with the signed-in person's own credentials (bind `cloudflare-tunnel-operat
 | **Cloudflare Tunnel** | State (Running / Starting / Degraded / Stopped), the tunnel's name and id, the manager's last error. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` to 2 / 0 (Stop asks first). | `PATCH …/deployments/cloudflared/scale` |
 | **Config → API Token** | **Connect** / **Replace token** writes the token. | `PATCH` (`POST` only if the bundle's empty one is missing) Secret `cloudflare-api`, `stringData.CLOUDFLARE_API_TOKEN` |
 | **Config → Accounts / Account ID** | The accounts the token can act in (or type the id). | manager `GET /api/accounts` via `…/services/http:cloudflare-tunnel-manager:http/proxy` |
-| **Config → Tunnels / Tunnel ID** | The account's tunnels, marked *this cluster* or *N routes elsewhere*, or **+ Create a new tunnel**. Picking a tunnel with someone else's routes shows them and requires **Replace its existing routes**. | manager `GET /api/tunnels?account=` |
+| **Config → Tunnels / Tunnel ID** | The account's tunnels, marked *this cluster* or *N routes elsewhere*, or **+ Create a new tunnel**. A tunnel with someone else's routes cannot just be saved; **Compare** opens the takeover below. | manager `GET /api/tunnels?account=` |
+| **Compare → Take it over** | Every route of that tunnel, with what it becomes here; per route *Add it here*, *Leave it as it is* or *Remove it*. Then our `cloudflared` joins the tunnel next to the old one, and our own hostnames move over once it is connected. Refuses a tunnel whose routes are in a file beside its `cloudflared`, and waits for Headlamp's isolation to be off. | manager `GET /api/routes`; `POST …/tunnelroutes`; `PATCH …/deployments/<name>` (restart) |
+| **Another tunnel in this cluster** | Every other `cloudflared` Deployment, found by its image: **Stop it** / **Start it** (0 / 1). | `PATCH …/deployments/<name>/scale` |
+| **Differences from Cloudflare** | What was added, changed or removed in Cloudflare since the manager last wrote it, and hostnames whose DNS points elsewhere. Nothing changes until a fix is picked. | manager `POST /api/fix`; `…/tunnelroutes` |
 | **Config → Save** | Saves the settings and runs a pass at once. | `PATCH` (`POST` only if missing) ConfigMap `cloudflare-tunnel-settings`; manager `POST /api/reconcile` |
 | **Cloudflare Tunnel Rules** | Each rule: `https://host` (open, copy) → `namespace/service:port`, its state (hover for the manager's message), **Edit**, **Remove** (asks first). | `GET/PATCH/DELETE …/tunnelroutes` |
 | **Add Tunnel Rule** | Subdomain (empty = the domain itself, `*` = wildcard), Domain (the allowed zones), Service and Internal Port (picked from the cluster's Services), optional path, HTTPS to the Service. Refuses what the manager would mark Invalid. | `POST …/tunnelroutes` |
-| **Network Isolation → App namespaces** | A switch per namespace, off until used. On: only its own pods and this tunnel's `cloudflared` reach it. Names any other NetworkPolicy there that still lets traffic in (Cilium's own kinds are not checked). Needs cluster-admin. | `POST/DELETE …/networkpolicies/isolate-namespace` |
+| **Network Isolation → App namespaces** | A switch per namespace, off until used. On: only its own pods and the `cloudflare-tunnel` namespace reach it. Names any other NetworkPolicy there that still lets traffic in (Cilium's own kinds are not checked). Needs cluster-admin. | `POST/DELETE …/networkpolicies/isolate-namespace` |
 | **Network Isolation → This stack** | The same for the tunnel, Headlamp and Keel, and limits what they can reach (`STACK` in `src/api.ts`). Selects only our own pods. Policies an older `install.yaml` applied show as on; **Update** replaces them. Headlamp's cannot be switched on unless the page was opened through this tunnel. Needs Cilium. | `POST/DELETE …/networkpolicies/rtg-*`, `…/ciliumnetworkpolicies/rtg-*` |
+
+If `cloudflare-tunnel/cloudflared` is somebody's own (no `part-of: headlamp-plugins` label), the page shows, starts and
+stops that one, and never changes its token: pick the tunnel it runs.
 
 ## Files
 

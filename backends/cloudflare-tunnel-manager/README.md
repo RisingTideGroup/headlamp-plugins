@@ -10,14 +10,19 @@ Each pass (every 30 s, or right after a Save in Headlamp):
    missing and waits;
 2. use the tunnel `TUNNEL_ID`, or find/create the one named `TUNNEL_NAME` (remotely managed);
 3. **takeover guard:** a tunnel this cluster has never written that already routes hostnames
-   (EasyPanel's, another cluster's) is left untouched unless `TUNNEL_ADOPT=replace`; checked
-   before its token is written, so no `cloudflared` of ours joins it;
+   (EasyPanel's, another cluster's) is left untouched unless `TUNNEL_ADOPT` is set; checked
+   before its token is written, so no `cloudflared` of ours joins it. One whose routes are in a
+   file beside its own `cloudflared` is always left untouched;
 4. write its token into Secret `cloudflared-token` (annotated with the tunnel id: that is how
-   it knows the tunnel is its own);
+   it knows the tunnel is its own). A Secret of that name that something else made is never
+   written; the pass stops and says so;
 5. read every `TunnelRoute` and build the tunnel's routes — exact hostnames before wildcards,
-   longer first, a path before the same host without one, a 404 catch-all last;
+   longer first, a path before the same host without one, a 404 catch-all last. Rules already in
+   Cloudflare keep their place, and one that was added, changed or removed there since the last
+   write is left alone and reported as a difference (`POST /api/fix` settles it);
 6. make DNS match: create a proxied CNAME to the tunnel where none exists, delete its own
-   records whose route is gone;
+   records whose route is gone. After a change of tunnel, its own records move only once a
+   `cloudflared` started with the new token is connected;
 7. write each route's status: `Ready`, `Invalid` (bad hostname, zone or service) or
    `Conflict` (the hostname's DNS already points elsewhere — left untouched).
 
@@ -26,11 +31,11 @@ the token can see, because api.cloudflare.com does not answer browsers); see `sr
 The plugin reaches it only through the Kubernetes API server's service proxy.
 
 Safety:
-- **Services are cluster-internal only** (`http(s)://<svc>.<ns>.svc.cluster.local:<port>` or
+- **Services are cluster-internal only** (`http(s)`, `tcp`, `ssh`, `rdp` or `smb://<svc>.<ns>.svc.cluster.local:<port>` or
   `http_status:404`), checked by the CRD and again here.
 - **DNS ownership:** records it creates carry `managed-by: cloudflare-tunnel-manager`; it deletes
   only records with that comment that point at its tunnel. A hand-built record is never
-  modified or removed.
+  modified or removed, unless somebody picks **Point it here**.
 - **Credentials:** the Cloudflare API token lives in Secret `cloudflare-api` and is used only
   by this process; its RBAC is limited to reading routes, writing their status, and one Secret.
 
@@ -49,7 +54,7 @@ Settings (written by the Headlamp plugin, or by kubectl; `src/settings.ts`):
 | ConfigMap `cloudflare-tunnel-settings` | `CLOUDFLARE_ACCOUNT_ID` | The account the tunnel lives in |
 | same | `TUNNEL_ID` or `TUNNEL_NAME` | An existing tunnel, or the name to find/create |
 | same | `TUNNEL_ZONES` | Optional allowlist; empty = every zone the token can see |
-| same | `TUNNEL_ADOPT` | `replace` = may take over a tunnel that already has routes |
+| same | `TUNNEL_ADOPT` | May take over a tunnel that already has routes: `keep` leaves them as they are, `replace` deletes them |
 | Deployment env | `TOKEN_SECRET_NAME`, `RECONCILE_SECONDS`, `PORT` | Defaults `cloudflared-token`, `30`, `8080` |
 
 - **Manifests:** [`deploy/cloudflare-tunnel-manager.yaml`](../../deploy/cloudflare-tunnel-manager.yaml),

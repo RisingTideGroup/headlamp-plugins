@@ -12,7 +12,20 @@
 // Route validation is the manager's own (backends/cloudflare-tunnel-manager/src/rules.ts,
 // imported, not copied), so the form refuses exactly what the manager would mark Invalid.
 
+import type { Difference, IngressRule } from '../../../backends/cloudflare-tunnel-manager/src/plan.ts';
 import { validateRoute } from '../../../backends/cloudflare-tunnel-manager/src/rules.ts';
+
+export type { Difference, IngressRule };
+
+/** One tunnel as it is in Cloudflare. */
+export interface TunnelRoutes {
+  id: string;
+  name: string;
+  status: string;
+  /** Its routes are in a file beside its cloudflared, not in Cloudflare. */
+  local: boolean;
+  rules: IngressRule[];
+}
 
 export const GROUP = 'tunnel.risingtidegroup.github.io';
 export const VERSION = 'v1alpha1';
@@ -44,7 +57,7 @@ export interface ManagerStatus {
   configured: boolean;
   missing: string[];
   tokenSet: boolean;
-  settings: { accountId: string; tunnelId: string; tunnelName: string; zones: string[]; adopt: boolean };
+  settings: { accountId: string; tunnelId: string; tunnelName: string; zones: string[]; adopt: string | boolean };
   lastPass: {
     at: string;
     ok: boolean;
@@ -52,6 +65,12 @@ export interface ManagerStatus {
     tunnel: { id: string; name: string; status?: string } | null;
     zones: string[];
     routes: number;
+    // Missing from a manager that is older than this page:
+    differences?: Difference[];
+    /** Hostnames still on the last tunnel until our cloudflared joins this one. */
+    waiting?: string[];
+    /** Rules whose hostname is a CNAME to somewhere else. */
+    elsewhere?: { route: string; hostname: string; content: string }[];
   } | null;
 }
 export interface Named {
@@ -75,6 +94,12 @@ export const listZones = (r: Request, account: string): Promise<Named[]> =>
 export const reconcileNow = (r: Request): Promise<ManagerStatus> =>
   r(`${managerPath}/api/reconcile`, { method: 'POST' });
 
+export const getTunnelRoutes = (r: Request, account: string, tunnel: string): Promise<TunnelRoutes> =>
+  r(`${managerPath}/api/routes?account=${encodeURIComponent(account)}&tunnel=${encodeURIComponent(tunnel)}`);
+/** Make Cloudflare match the cluster for one difference, or point one hostname's CNAME here. */
+export const fix = (r: Request, what: { useCluster: string } | { pointHere: string }): Promise<ManagerStatus> =>
+  r(`${managerPath}/api/fix?${new URLSearchParams(what as Record<string, string>)}`, { method: 'POST' });
+
 // --- settings and token -----------------------------------------------------------------
 
 export interface SettingsInput {
@@ -83,7 +108,7 @@ export interface SettingsInput {
   tunnelId: string;
   /** … or a new one to create with this name. */
   tunnelName: string;
-  /** Take over a tunnel that already has routes (they are replaced). */
+  /** Take over a tunnel that already has routes; they stay as they are. */
   adopt: boolean;
 }
 
@@ -102,7 +127,7 @@ export function settingsData(s: SettingsInput): Record<string, string> {
     CLOUDFLARE_ACCOUNT_ID: s.accountId.trim().toLowerCase(),
     TUNNEL_ID: s.tunnelId.trim().toLowerCase(),
     TUNNEL_NAME: s.tunnelId ? '' : s.tunnelName.trim(),
-    TUNNEL_ADOPT: s.adopt ? 'replace' : '',
+    TUNNEL_ADOPT: s.adopt ? 'keep' : '',
   };
 }
 
@@ -145,6 +170,8 @@ export async function saveToken(r: Request, token: string): Promise<void> {
 
 export interface DeploymentState {
   name: string;
+  /** false: somebody's own cloudflared, which runs with its own token. */
+  ours: boolean;
   replicas: number;
   ready: number;
 }
@@ -159,13 +186,46 @@ export async function getConnector(r: Request): Promise<DeploymentState> {
     if (status !== 404 && status !== 403) throw e;
     return get((name = CONNECTORS[1]));
   });
-  return { name, replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
+  const mine = d?.metadata?.labels?.['app.kubernetes.io/part-of'] === 'headlamp-plugins';
+  return { name, ours: mine, replicas: d?.spec?.replicas ?? 0, ready: d?.status?.readyReplicas ?? 0 };
 }
 
 export async function scaleConnector(r: Request, name: string, replicas: number): Promise<void> {
   if (!Number.isInteger(replicas) || replicas < 0 || replicas > 10) throw new Error('replicas must be 0–10');
   await r(
     `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}/scale`,
+    json('PATCH', { spec: { replicas } }, 'application/merge-patch+json')
+  );
+}
+
+/** A rolling restart, so that the pods read the token of the tunnel in use. */
+export async function restartConnector(r: Request, name: string): Promise<void> {
+  const annotations = { 'kubectl.kubernetes.io/restartedAt': new Date().toISOString() };
+  await r(
+    `/apis/apps/v1/namespaces/${NAMESPACE}/deployments/${name}`,
+    json('PATCH', { spec: { template: { metadata: { annotations } } } }, 'application/merge-patch+json')
+  );
+}
+
+/** Somebody else's cloudflared in this cluster, besides the one that runs the tunnel in use. */
+export interface OtherTunnel {
+  namespace: string;
+  name: string;
+  replicas: number;
+}
+export async function listOtherTunnels(r: Request): Promise<OtherTunnel[]> {
+  const list = await r('/apis/apps/v1/deployments');
+  const items = (list?.items ?? []) as any[];
+  const inUse = CONNECTORS.find(n => items.some(d => d.metadata.namespace === NAMESPACE && d.metadata.name === n));
+  return items
+    .filter(d => !(d.metadata.namespace === NAMESPACE && d.metadata.name === inUse))
+    .filter(d => d.metadata.labels?.['app.kubernetes.io/part-of'] !== 'headlamp-plugins')
+    .filter(d => ((d.spec?.template?.spec?.containers ?? []) as any[]).some(c => /(^|\/)cloudflared([:@]|$)/.test(c.image ?? '')))
+    .map(d => ({ namespace: d.metadata.namespace, name: d.metadata.name, replicas: d.spec?.replicas ?? 1 }));
+}
+export async function scaleOtherTunnel(r: Request, t: OtherTunnel, replicas: number): Promise<void> {
+  await r(
+    `/apis/apps/v1/namespaces/${t.namespace}/deployments/${t.name}/scale`,
     json('PATCH', { spec: { replicas } }, 'application/merge-patch+json')
   );
 }
@@ -220,6 +280,7 @@ export interface TunnelRoute {
   hostname: string;
   service: string;
   path?: string;
+  originRequest?: Record<string, unknown>;
   state: 'Ready' | 'Invalid' | 'Conflict' | 'Pending';
   message: string;
 }
@@ -231,6 +292,7 @@ export function toRoute(obj: any): TunnelRoute {
     hostname: obj?.spec?.hostname ?? '',
     service: obj?.spec?.service ?? '',
     ...(obj?.spec?.path ? { path: obj.spec.path } : {}),
+    ...(obj?.spec?.originRequest ? { originRequest: obj.spec.originRequest } : {}),
     state: st.state === 'Ready' || st.state === 'Invalid' || st.state === 'Conflict' ? st.state : 'Pending',
     message: st.message ?? 'waiting for the manager',
   };
@@ -272,6 +334,7 @@ export interface RuleInput {
   hostname: string;
   service: string;
   path?: string;
+  originRequest?: Record<string, unknown>;
 }
 
 export function checkRule(rule: RuleInput, zones: string[]): string | null {
@@ -284,7 +347,12 @@ export function checkRule(rule: RuleInput, zones: string[]): string | null {
 
 function spec(rule: RuleInput) {
   const path = rule.path?.trim();
-  return { hostname: rule.hostname.trim().toLowerCase(), service: rule.service.trim(), ...(path ? { path } : {}) };
+  return {
+    hostname: rule.hostname.trim().toLowerCase(),
+    service: rule.service.trim(),
+    ...(path ? { path } : {}),
+    ...(rule.originRequest ? { originRequest: rule.originRequest } : {}),
+  };
 }
 
 export async function createRule(r: Request, rule: RuleInput, zones: string[], taken: string[]): Promise<string> {
@@ -330,7 +398,8 @@ const NS_NAME = 'kubernetes.io/metadata.name';
 
 /** Our pods carry both labels; another tunnel or Keel may carry the first one too. */
 const ours = (name: string) => ({ 'app.kubernetes.io/name': name, 'app.kubernetes.io/part-of': 'headlamp-plugins' });
-const fromTunnel = { namespaceSelector: { matchLabels: { [NS_NAME]: NAMESPACE } }, podSelector: { matchLabels: ours('cloudflared') } };
+// The whole namespace: the cloudflared in it can be somebody's own, with labels of its own.
+const fromTunnel = { namespaceSelector: { matchLabels: { [NS_NAME]: NAMESPACE } } };
 
 /** Not app namespaces: the cluster's own, and the stack's, which have their own switches (STACK). */
 const NOT_OFFERED = ['kube-system', 'kube-public', 'kube-node-lease', NAMESPACE, 'headlamp', 'keel'];
@@ -600,4 +669,156 @@ export function throughTunnel(host: string, routes: TunnelRoute[], connector: De
         (x.hostname === host || (x.hostname.startsWith('*.') && host.endsWith(x.hostname.slice(1))))
     )
   );
+}
+
+// --- what Cloudflare has and the cluster does not -----------------------------------------------
+
+/** What is needed to turn a Cloudflare rule into a TunnelRoute. */
+export interface Cluster {
+  services: any[];
+  netpols: any[];
+}
+export async function readCluster(r: Request): Promise<Cluster> {
+  const [services, netpols] = await Promise.all([r('/api/v1/services'), r(NETPOLS)]);
+  return { services: services?.items ?? [], netpols: netpols?.items ?? [] };
+}
+
+const DEFAULT_PORT: Record<string, number> = { http: 80, https: 443, ssh: 22, rdp: 3389, smb: 445 };
+
+/**
+ * A Cloudflare rule as a TunnelRoute, or why it cannot be one. A short Service name means one in the
+ * namespace its old cloudflared runs in; ours runs elsewhere, so the full address is written out.
+ */
+export function toRule(
+  rule: IngressRule,
+  cluster: Cluster,
+  oldNamespace: string,
+  zones: string[]
+): { rule: RuleInput; problem?: undefined } | { problem: string; rule?: undefined } {
+  if (!rule.hostname) return { problem: 'It has no hostname.' };
+  const base = { hostname: rule.hostname.toLowerCase(), ...(rule.path ? { path: rule.path } : {}) };
+  const origin = rule.originRequest ?? {};
+  const done = (service: string, extra: Record<string, unknown> = {}) => {
+    const all = { ...origin, ...extra };
+    const out: RuleInput = { ...base, service, ...(Object.keys(all).length ? { originRequest: all } : {}) };
+    const problem = checkRule(out, zones);
+    return problem ? { problem } : { rule: out };
+  };
+  if (rule.service === 'http_status:404') return done(rule.service);
+  if (origin.caPool) return { problem: `It uses a certificate file (${origin.caPool}) inside the old tunnel's pod.` };
+  const m = /^(https?|tcp|ssh|rdp|smb):\/\/([^/:]+)(?::(\d+))?\/?$/.exec(rule.service);
+  if (!m) return { problem: `${rule.service} is not a Service in this cluster.` };
+  const [, scheme, host, portText] = m;
+  const port = Number(portText ?? DEFAULT_PORT[scheme]);
+  if (!port) return { problem: `${rule.service} has no port.` };
+  const parts = host.toLowerCase().replace(/\.$/, '').split('.');
+  const inCluster = parts.length <= 2 || (parts[2] === 'svc' && ['', 'cluster.local'].includes(parts.slice(3).join('.')));
+  if (parts.length === 1 && parts[0] !== 'localhost' && !oldNamespace) {
+    return { problem: `Choose where the old tunnel runs, to tell which namespace "${host}" is in.` };
+  }
+  const svc =
+    cluster.services.find(s => s.spec?.clusterIP === host) ??
+    (inCluster ? cluster.services.find(s => s.metadata.name === parts[0] && s.metadata.namespace === (parts[1] ?? oldNamespace)) : undefined);
+  if (!svc) return { problem: `${rule.service} is not a Service in this cluster.` };
+  const { namespace, name } = svc.metadata;
+  const headless = svc.spec?.clusterIP === 'None';
+  if (!headless && svc.spec?.type !== 'ExternalName' && !((svc.spec?.ports ?? []) as any[]).some(p => p.port === port)) {
+    return { problem: `Service ${namespace}/${name} has no port ${port}.` };
+  }
+  if (keepsTunnelOut(namespace, cluster.netpols)) {
+    return { problem: `Network policies in ${namespace} keep our tunnel out. Isolate ${namespace} under Network Isolation first: that lets it in.` };
+  }
+  const full = `${name}.${namespace}.svc.cluster.local`;
+  // cloudflared checks the certificate against the address; a longer address must not change the name it expects.
+  const checksName = scheme === 'https' && !origin.noTLSVerify && !origin.originServerName && !origin.matchSNItoHost && host !== full;
+  return done(`${scheme}://${full}:${port}`, checksName ? { originServerName: host } : {});
+}
+
+/** Everything in the namespace is closed, and no policy there lets our namespace in. */
+function keepsTunnelOut(namespace: string, netpols: any[]): boolean {
+  const here = netpols.filter(p => p.metadata.namespace === namespace && (p.spec?.policyTypes ?? ['Ingress']).includes('Ingress'));
+  const closed = here.some(p => !Object.keys(p.spec?.podSelector?.matchLabels ?? {}).length && !(p.spec?.podSelector?.matchExpressions ?? []).length);
+  const admits = here.some(p =>
+    ((p.spec?.ingress ?? []) as any[]).some(
+      rule =>
+        !(rule?.from ?? []).length ||
+        (rule.from as any[]).some(peer => {
+          if (!peer.namespaceSelector) return false;
+          const { matchLabels = {}, matchExpressions = [] } = peer.namespaceSelector;
+          return matchExpressions.length === 0 && Object.entries(matchLabels).every(([k, v]) => k === NS_NAME && v === NAMESPACE);
+        })
+    )
+  );
+  return closed && !admits;
+}
+
+/** Create a TunnelRoute from Cloudflare's rule, or give an existing one Cloudflare's values. */
+export async function importRule(r: Request, rule: RuleInput, zones: string[], taken: string[], existing?: string | null): Promise<void> {
+  const problem = checkRule(rule, zones);
+  if (problem) throw new Error(problem);
+  const name = existing ?? routeName(rule.hostname, taken);
+  const send = (dryRun: boolean) =>
+    existing
+      ? r(`${routesPath}/${name}${dryRun ? '?dryRun=All' : ''}`, json('PATCH', [{ op: 'replace', path: '/spec', value: spec(rule) }], 'application/json-patch+json'))
+      : r(
+          `${routesPath}${dryRun ? '?dryRun=All' : ''}`,
+          json('POST', { apiVersion: `${GROUP}/${VERSION}`, kind: 'TunnelRoute', metadata: { name, namespace: NAMESPACE }, spec: spec(rule) })
+        );
+  // An older TunnelRoute definition drops settings it does not know without saying so.
+  const tried = await send(true);
+  if (rule.originRequest && !tried?.spec?.originRequest) {
+    throw new Error(`${rule.hostname} has settings (${Object.keys(rule.originRequest).join(', ')}) that the installed TunnelRoute definition cannot hold. Update the bundle first.`);
+  }
+  await send(false);
+}
+
+export type Choice = 'import' | 'leave' | 'remove';
+export interface TakeoverPlan {
+  accountId: string;
+  tunnel: TunnelRoutes;
+  rows: { rule: IngressRule; choice: Choice; as?: RuleInput }[];
+  zones: string[];
+}
+const keyOf = (x: { hostname?: string; path?: string }) => `${(x.hostname ?? '').toLowerCase()} ${x.path ?? ''}`;
+const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
+
+/**
+ * Join an existing tunnel with its routes. Each step leaves everything reachable, so it can stop
+ * anywhere: the old cloudflared serves the tunnel throughout, and ours stays on the last tunnel
+ * until every address is written out in full. Hostnames of ours move last (the manager does that).
+ */
+export async function takeOver(r: Request, plan: TakeoverPlan, connector: string | null, step: (s: string) => void, wait = pause): Promise<void> {
+  step('Reading the tunnel again');
+  const now = await getTunnelRoutes(r, plan.accountId, plan.tunnel.id);
+  if (JSON.stringify(now.rules) !== JSON.stringify(plan.tunnel.rules)) throw new Error('Its routes changed since you opened this. Close it and compare again.');
+  const taken = (await listRoutes(r)).map(x => x.name);
+  const mine = new Set((await listRoutes(r)).map(keyOf));
+  const imports = plan.rows.filter(x => x.choice === 'import' && x.as && !mine.has(keyOf(x.as)));
+  step('Connecting to the tunnel');
+  await saveSettings(r, { accountId: plan.accountId, tunnelId: plan.tunnel.id, tunnelName: '', adopt: true });
+  const s = await reconcileNow(r);
+  if (!s.lastPass?.ok || s.lastPass.tunnel?.id !== plan.tunnel.id) throw new Error(s.lastPass?.error || 'The manager did not connect to it.');
+  if (!s.lastPass.differences) throw new Error('The manager is older than this page; restart it first.');
+  for (const x of imports) {
+    step(`Importing ${x.as!.hostname}`);
+    const name = routeName(x.as!.hostname, taken);
+    await importRule(r, x.as!, plan.zones, taken);
+    taken.push(name);
+  }
+  for (const x of plan.rows.filter(y => y.choice === 'remove')) {
+    step(`Removing ${x.rule.hostname ?? 'the catch-all'}`);
+    await fix(r, { useCluster: keyOf(x.rule) });
+  }
+  const t = await reconcileNow(r);
+  if (!t.lastPass?.ok) throw new Error(t.lastPass?.error || 'The manager could not write the routes.');
+  if (!connector) return; // somebody's own cloudflared serves it already
+  step('Restarting our tunnel on it');
+  await restartConnector(r, connector);
+  step('Waiting for it to connect; this page can be unreachable for a minute');
+  for (let i = 0; i < 60; i++) {
+    await wait(3000);
+    const st = await getStatus(r).catch(() => null); // this page's own hostname may be moving
+    if (st?.lastPass?.ok && st.lastPass.tunnel?.id === plan.tunnel.id && !st.lastPass.waiting?.length) return;
+  }
+  throw new Error('Our tunnel has not connected after three minutes. Look at its pods in Headlamp; the old tunnel still serves its hostnames.');
 }

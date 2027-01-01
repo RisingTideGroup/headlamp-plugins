@@ -55,15 +55,20 @@ spec:
                 maxLength: 253
                 pattern: ^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$
                 type: string
+              originRequest:
+                description: Cloudflare's settings for this route, e.g. noTLSVerify,
+                  httpHostHeader, access. Passed on unchanged.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
               path:
                 description: Optional path regular expression, e.g. ^/api.
                 maxLength: 200
                 type: string
               service:
-                description: A cluster Service, http(s)://<service>.<namespace>.svc.cluster.local:<port>,
+                description: A cluster Service, <http|https|tcp|ssh|rdp|smb>://<service>.<namespace>.svc.cluster.local:<port>,
                   or http_status:404.
                 maxLength: 300
-                pattern: ^(https?://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:[0-9]{1,5}|http_status:404)$
+                pattern: ^((https?|tcp|ssh|rdp|smb)://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.svc\.cluster\.local:[0-9]{1,5}|http_status:404)$
                 type: string
             required:
             - hostname
