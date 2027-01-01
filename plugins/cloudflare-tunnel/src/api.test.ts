@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  blockedFrom,
   changeTunnels,
   checkRule,
-  Cluster,
   Connector,
   connectorManifest,
   connectorState,
@@ -14,12 +12,9 @@ import {
   hostnameOf,
   importRule,
   importTunnel,
-  isolationPolicy,
   listConnectors,
-  listIsolation,
   listServices,
   moveHostname,
-  networkNote,
   parseServiceUrl,
   Request,
   routeName,
@@ -27,20 +22,17 @@ import {
   saveToken,
   scaleConnector,
   serviceUrl,
-  setIsolation,
-  setStackIsolation,
   settingsData,
   splitHostname,
-  stackFor,
   startHere,
   throughTunnel,
   toRoute,
   toRule,
   tunnelInLog,
-  tunnelNamespaces,
   TunnelResult,
   updateRule,
 } from './api';
+import type { Cluster } from './network';
 
 const zones = ['example.org', 'example.net'];
 const ACCT = 'fb5d0e8640b72b5cf3da11b57995ec42';
@@ -259,136 +251,19 @@ describe('the cloudflared of the cluster', () => {
   });
 });
 
-describe('namespace isolation', () => {
-  const policy = (namespace: string, name: string, ingress: unknown[]) => ({ metadata: { namespace, name }, spec: { podSelector: {}, ingress } });
-  const nsPeer = (name: string) => ({ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': name } } });
-  const list = (names: string[], policies: unknown[]) =>
-    listIsolation(
-      fake({
-        '/api/v1/namespaces': { items: names.map(name => ({ metadata: { name } })) },
-        '/apis/networking.k8s.io/v1/networkpolicies': { items: policies },
-      }).request
-    );
-
-  it('turns on by creating one policy, off by deleting only that one', async () => {
-    const { request, calls, body } = fake();
-    await setIsolation(request, 'client-a', true);
-    await setIsolation(request, 'client-a', false);
-    const c = '/apis/networking.k8s.io/v1/namespaces/client-a/networkpolicies';
-    expect(calls.map(x => `${x.init?.method} ${x.path}`)).toEqual([`POST ${c}`, `DELETE ${c}/isolate-namespace`]);
-    expect(body(0)).toEqual(isolationPolicy('client-a'));
-  });
-
-  it('leaves the cluster namespaces and the bundle alone', async () => {
-    const { request, calls } = fake();
-    for (const ns of ['kube-system', 'headlamp', 'cloudflare-tunnel', 'keel', '../x']) await expect(setIsolation(request, ns, true)).rejects.toThrow();
-    expect(calls).toHaveLength(0);
-    expect((await list(['kube-system', 'headlamp', 'client-b', 'client-a'], [])).apps.map(n => n.name)).toEqual(['client-a', 'client-b']);
-  });
-
-  it('reports our policy, and only ours, as isolated', async () => {
-    const foreign = policy('b', 'isolate-namespace', []);
-    expect((await list(['a', 'b'], [isolationPolicy('a'), foreign])).apps).toEqual([
-      { name: 'a', isolated: true, openedBy: [], missing: [] },
-      { name: 'b', isolated: false, openedBy: [], missing: [] },
-    ]);
-  });
-
-  it('lets in every namespace that runs a tunnel, and says when one came later', async () => {
-    const c = (namespace: string, replicas: number) => ({ namespace, replicas }) as Connector;
-    const from = tunnelNamespaces([c('edge', 1), c('old', 0)]);
-    expect(from).toEqual(['cloudflare-tunnel', 'edge']);
-    const responses = (p: unknown) => fake({ '/api/v1/namespaces': { items: [{ metadata: { name: 'a' } }] }, '/apis/networking.k8s.io/v1/networkpolicies': { items: [p] } }).request;
-    expect((await listIsolation(responses(isolationPolicy('a')), from)).apps[0]).toMatchObject({ missing: ['edge'], openedBy: [] });
-    expect((await listIsolation(responses(isolationPolicy('a', from)), from)).apps[0]).toMatchObject({ missing: [], openedBy: [] });
-    const calls: string[] = [];
-    await setIsolation(async (path, init) => {
-      calls.push(init!.method!);
-      if (init!.method === 'POST') throw Object.assign(new Error('exists'), { status: 409 });
-    }, 'a', true, from);
-    expect(calls).toEqual(['POST', 'PATCH']);
-  });
-
-  it('names the policies that still let other traffic in', async () => {
-    const policies = [
-      isolationPolicy('a'),
-      policy('a', 'default-deny', []),
-      policy('a', 'same-ns', [{ from: [{ podSelector: {} }] }]),
-      policy('a', 'tunnel', [{ from: [nsPeer('cloudflare-tunnel')] }]),
-      policy('a', 'self', [{ from: [nsPeer('a')] }]),
-      policy('a', 'everyone', [{}]),
-      policy('a', 'all-namespaces', [{ from: [{ namespaceSelector: {} }] }]),
-      policy('a', 'one-namespace', [{ from: [nsPeer('b')] }]),
-      policy('a', 'addresses', [{ from: [{ ipBlock: { cidr: '10.0.0.0/8' } }] }]),
-      policy('b', 'elsewhere', [{}]),
-    ];
-    expect((await list(['a'], policies)).apps[0].openedBy).toEqual(['everyone', 'all-namespaces', 'one-namespace', 'addresses']);
-  });
-});
-
-describe("the stack's own isolation", () => {
-  const NP = '/apis/networking.k8s.io/v1/networkpolicies';
-  const CNP = '/apis/cilium.io/v2/ciliumnetworkpolicies';
-  const names = { '/api/v1/namespaces': { items: ['headlamp', 'cloudflare-tunnel'].map(name => ({ metadata: { name } })) } };
-  const at = (namespace: string, list: string[]) => ({ items: list.map(name => ({ metadata: { name, namespace } })) });
-
-  it('is off on a fresh install, and only offers what is installed', async () => {
-    const s = await listIsolation(fake(names).request);
-    expect(s.stack.map(x => [x.id, x.on])).toEqual([['tunnel', false], ['headlamp', false]]);
-    expect(s.cilium).toBe(true);
-  });
-
-  it('without Cilium says so; any other failure is not taken for that', async () => {
-    const failing = (status: number): Request => async path => {
-      if (path === CNP) throw Object.assign(new Error('x'), { status });
-      return (names as Record<string, unknown>)[path] ?? {};
-    };
-    expect((await listIsolation(failing(404))).cilium).toBe(false);
-    await expect(listIsolation(failing(403))).rejects.toThrow();
-  });
-
-  it("shows an older install's policies as on, and removes them without cutting Headlamp off in between", async () => {
-    const { request, calls } = fake({
-      ...names,
-      [NP]: at('headlamp', ['allow-dns', 'default-deny', 'ingress-from-cloudflared', 'mine']),
-      [CNP]: at('headlamp', ['headlamp-to-apiserver']),
-    });
-    const hl = (await listIsolation(request)).stack.find(x => x.id === 'headlamp')!;
-    expect(hl.on).toBe(true);
-    calls.length = 0;
-    await setStackIsolation(request, hl, false);
-    expect(calls.map(c => c.path.split('/').pop())).toEqual(['rtg-headlamp', 'rtg-headlamp', 'default-deny', 'allow-dns', 'ingress-from-cloudflared', 'headlamp-to-apiserver']);
-    calls.length = 0;
-    await setStackIsolation(request, hl, true);
-    expect(calls.map(c => c.init!.method)).toEqual(['POST', 'POST', 'DELETE', 'DELETE', 'DELETE', 'DELETE']);
-    expect(calls[0].path).toContain('ciliumnetworkpolicies');
-  });
-
-  it("leaves a default-deny alone that did not come with ours", async () => {
-    const { request } = fake({ ...names, [NP]: at('cloudflare-tunnel', ['default-deny', 'allow-dns']) });
-    expect((await listIsolation(request)).stack[0]).toMatchObject({ on: false, old: [] });
-  });
-
-  it('selects only pods with both of our labels', () => {
-    for (const p of stackFor().flatMap(s => s.policies)) {
-      expect(Object.keys((p.spec.podSelector ?? p.spec.endpointSelector).matchLabels)).toEqual(['app.kubernetes.io/name', 'app.kubernetes.io/part-of']);
-    }
-  });
-
-  it('knows whether this page came through a tunnel', () => {
-    const route = (hostname: string, state: 'Ready' | 'Waiting' = 'Ready', ns = 'headlamp') => ({ name: 'x', hostname, tunnel: '', service: serviceUrl(ns, 'rtg-headlamp', 4466), state, message: '' });
-    expect(throughTunnel('hl.example.org', [route('hl.example.org')])).toBe(true);
-    expect(throughTunnel('hl.example.org', [route('*.example.org')])).toBe(true);
-    expect(throughTunnel('localhost', [])).toBe(true);
-    expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Waiting')])).toBe(false);
-    expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Ready', 'apps')])).toBe(false);
-    expect(throughTunnel('old.example.org', [route('hl.example.org')])).toBe(false);
-  });
+it('knows whether this page came through a tunnel', () => {
+  const route = (hostname: string, state: 'Ready' | 'Waiting' = 'Ready', ns = 'headlamp') => ({ name: 'x', hostname, tunnel: '', service: serviceUrl(ns, 'rtg-headlamp', 4466), state, message: '' });
+  expect(throughTunnel('hl.example.org', [route('hl.example.org')])).toBe(true);
+  expect(throughTunnel('hl.example.org', [route('*.example.org')])).toBe(true);
+  expect(throughTunnel('localhost', [])).toBe(true);
+  expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Waiting')])).toBe(false);
+  expect(throughTunnel('hl.example.org', [route('hl.example.org', 'Ready', 'apps')])).toBe(false);
+  expect(throughTunnel('old.example.org', [route('hl.example.org')])).toBe(false);
 });
 
 describe('bringing a tunnel in', () => {
   const svc = (namespace: string, name: string, port: number, clusterIP = '10.0.0.1') => ({ metadata: { namespace, name }, spec: { clusterIP, ports: [{ port }] } });
-  const cluster: Cluster = { services: [svc('edge', 'shop', 80), svc('b', 'portal', 443, '10.0.0.2'), svc('b', 'db', 5432, '10.0.0.3')], netpols: [], deployments: [], namespaces: {} };
+  const cluster: Cluster = { services: [svc('edge', 'shop', 80), svc('b', 'portal', 443, '10.0.0.2'), svc('b', 'db', 5432, '10.0.0.3')], netpols: [], deployments: [], pods: [], namespaces: {}, cilium: [], unread: [] };
   const as = (service: string, originRequest?: Record<string, unknown>, c = cluster, ns = 'edge') =>
     toRule({ hostname: 'App.example.org', service, ...(originRequest ? { originRequest } : {}) }, c, ns, zones);
 
@@ -406,58 +281,6 @@ describe('bringing a tunnel in', () => {
       expect(as(service).problem).toContain(why);
     }
     expect(as('http://shop', undefined, cluster, '').problem).toContain('Choose which namespace');
-  });
-
-  it('imports whatever the network policies say, and only says what they block', () => {
-    const shut = { metadata: { namespace: 'edge', name: 'd' }, spec: { podSelector: {}, policyTypes: ['Ingress'] } };
-    const from = (peer: object) => ({ metadata: { namespace: 'edge', name: 'f' }, spec: { podSelector: {}, ingress: [{ from: [peer] }] } });
-    const closed = { ...cluster, netpols: [shut] };
-    const { service } = as('http://shop', undefined, closed).rule!;
-    const blocked = (netpols: unknown[], namespaces = {}) => blockedFrom(service, ['cloudflare-tunnel', 'cf'], { ...cluster, netpols, namespaces }).map(b => b.from);
-    expect(blocked([])).toEqual([]);
-    expect(blocked([shut])).toEqual(['cloudflare-tunnel', 'cf']);
-    expect(blocked([shut, isolationPolicy('edge')])).toEqual(['cf']);
-    expect(blocked([shut, from({ namespaceSelector: { matchLabels: { role: 'tunnel' } } })], { cf: { role: 'tunnel' } })).toEqual(['cloudflare-tunnel']);
-    expect(blocked([shut, from({ namespaceSelector: { matchExpressions: [{ key: 'role', operator: 'In', values: ['tunnel'] }] } })], { cf: { role: 'tunnel' } })).toEqual(['cloudflare-tunnel']);
-    expect(blocked([shut, from({ namespaceSelector: {} })])).toEqual([]);
-    const c = (tunnelId: string, namespace: string) => ({ tunnelId, namespace, replicas: 1 }) as Connector;
-    expect(networkNote(service, T1, [c(T1, 'cf'), c(T2, 'other')], closed)).toMatch(/blocks the cloudflared in cf \(policy in edge\)/);
-    expect(networkNote(service, T1, [], closed)).toBe('');
-  });
-
-  it("sees what Headlamp's own isolation, or a limit on the tunnel's namespace, blocks", () => {
-    const labels = { 'app.kubernetes.io/name': 'headlamp', 'app.kubernetes.io/part-of': 'headlamp-plugins' };
-    const dep = (namespace: string, l: object, image: string) => ({ metadata: { namespace }, spec: { template: { metadata: { labels: l }, spec: { containers: [{ image }] } } } });
-    const at = (netpols: unknown[]): Cluster => ({
-      services: [{ metadata: { namespace: 'headlamp', name: 'headlamp' }, spec: { selector: { 'app.kubernetes.io/name': 'headlamp' } } }],
-      deployments: [dep('headlamp', labels, 'headlamp'), dep('cloudflared', { app: 'cf' }, 'cloudflare/cloudflared')],
-      namespaces: {},
-      netpols,
-    });
-    const isolated = (tunnels?: string[]) => stackFor(tunnels).find(s => s.id === 'headlamp')!.policies.filter(p => p.kind === 'NetworkPolicy');
-    const blocked = (netpols: unknown[]) => blockedFrom(serviceUrl('headlamp', 'headlamp', 4466), ['cloudflare-tunnel', 'cloudflared'], at(netpols));
-    // Switched on before the tunnels could run elsewhere.
-    expect(blocked(isolated())).toEqual([{ from: 'cloudflared', by: 'headlamp' }]);
-    expect(blocked(isolated(['cloudflare-tunnel', 'cloudflared']))).toEqual([]);
-    const limit = (podSelector: object, to: object[]) => [{ metadata: { namespace: 'cloudflared' }, spec: { podSelector, policyTypes: ['Egress'], egress: [{ to }] } }];
-    expect(blocked(limit({}, [{ ipBlock: { cidr: '0.0.0.0/0', except: ['10.0.0.0/8'] } }]))).toEqual([{ from: 'cloudflared', by: 'cloudflared' }]);
-    expect(blocked(limit({}, [{ namespaceSelector: {} }]))).toEqual([]);
-    expect(blocked(limit({ matchLabels: { app: 'other' } }, []))).toEqual([]);
-  });
-
-  it("keeps somebody's own cloudflared let in when an older install's Keel policies are updated", async () => {
-    const { request, calls } = fake({});
-    const old = { id: 'keel', title: 'Keel', namespace: 'keel', allows: '', on: true, old: [{ kind: 'NetworkPolicy', name: 'ingress-from-cloudflared' }], missing: [] } as const;
-    await setStackIsolation(request, { ...old, old: [...old.old], missing: [] }, true, ['cloudflare-tunnel', 'cloudflared']);
-    const sent = JSON.stringify(calls);
-    expect(sent).toContain('cloudflare-tunnel');
-    expect(sent).toMatch(/metadata\.name[^}]*cloudflared/);
-  });
-
-  it('offers to let a tunnel in where Headlamp was isolated before it came', async () => {
-    const policy = stackFor().find(s => s.id === 'headlamp')!.policies.find(p => p.kind === 'NetworkPolicy');
-    const { request } = fake({ '/api/v1/namespaces': { items: [{ metadata: { name: 'headlamp' } }] }, '/apis/networking.k8s.io/v1/networkpolicies': { items: [policy] } });
-    expect((await listIsolation(request, ['cloudflare-tunnel', 'cloudflared'])).stack[0]).toMatchObject({ on: true, missing: ['cloudflared'] });
   });
 
   it('does not save a rule whose settings the installed definition drops', async () => {

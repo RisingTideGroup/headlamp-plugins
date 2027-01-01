@@ -16,15 +16,32 @@ tunnel token.
 | **Hostnames → Move** | Sends a hostname through another tunnel, without taking it offline: see the [manager](../../backends/cloudflare-tunnel-manager). | `PATCH …/tunnelroutes/<name>`, `spec.tunnel` |
 | **Hostnames → Add hostname** | Subdomain (empty = the domain itself, `*` = wildcard), Domain, Tunnel, Service and Internal Port (picked from the cluster's Services), optional path, HTTPS to the Service. Refuses what the manager would mark Invalid. | `POST …/tunnelroutes` |
 | **Tunnels** | Each managed tunnel and the `cloudflared` Deployments that serve it, in any namespace: **Start** / **Stop** (names the hostnames that go offline). **Run it here** / **Add another cloudflared** starts the bundle's `cloudflared` if it reads that tunnel's token, else creates `cloudflared-<id>`. **Stop managing** leaves the tunnel in Cloudflare as it is. | `GET /apis/apps/v1/deployments`, `GET …/pods/<name>/log`, `PATCH …/scale`, `POST …/deployments` |
-| **Tunnels → Compare** | Pick a tunnel, those running in this cluster first. Its routes in Cloudflare next to what is here; the ticked ones are created as `TunnelRoute`s and the tunnel is managed from then on. It keeps its `cloudflared`, its other routes and its DNS records. Network policies and isolation never stop an import. | manager `GET /api/tunnels`, `/api/routes`; `POST …/tunnelroutes` |
+| **Tunnels → Compare** | Pick a tunnel, those running in this cluster first. Its routes in Cloudflare next to what is here; the ticked ones are created as `TunnelRoute`s and the tunnel is managed from then on. It keeps its `cloudflared`, its other routes and its DNS records. Network policies never stop an import. | manager `GET /api/tunnels`, `/api/routes`; `POST …/tunnelroutes` |
 | **Tunnels → New tunnel** | Creates one in Cloudflare and starts a `cloudflared` for it. | ConfigMap `cloudflare-tunnel-settings`, `TUNNELS` |
 | **Differences from Cloudflare** | Per tunnel, what was added, changed or removed in Cloudflare since the manager last wrote it, and hostnames whose DNS points elsewhere. Nothing changes until a fix is picked. | manager `POST /api/fix`; `…/tunnelroutes` |
 | **Config** | The API token (written, never read) and the account. | `PATCH` Secret `cloudflare-api`; ConfigMap `cloudflare-tunnel-settings` |
-| **Network isolation (optional)** | A switch per app namespace, and for the tunnel, Headlamp and Keel; off until used, and nothing else on the page needs it. On: only its own pods and the namespaces that run a `cloudflared` can connect to it. If a `cloudflared` starts in another namespace later, **Let … in** adds it. Names any other NetworkPolicy there that still lets traffic in (Cilium's own kinds are not checked). Headlamp's cannot be switched on unless the page was opened through a tunnel. The stack's switches need Cilium; all need cluster-admin. | `POST/PATCH/DELETE …/networkpolicies`, `…/ciliumnetworkpolicies` |
+| **Network policies** (tab) | For each hostname and each `cloudflared` that serves it: does it get through to the app, and which policy blocks it. **Allow** adds that one path. For each namespace: what can connect to it, what it can connect to, and by which policy; **Remove** takes one rule away. **Block other namespaces** closes a namespace to everything but its own pods and what its policies let in, and offers to keep the hostnames that this would cut off. | `GET` pods, Deployments, Services, namespaces; `GET/POST/PATCH/DELETE …/networkpolicies` |
 
 Which tunnel somebody's own `cloudflared` runs comes from its pod's log, where it says so when it
 starts. If the log no longer has that line, the page says so, and the tunnel can still be picked in
 **Compare**.
+
+## Network policies
+
+The tab works on the policies the cluster has, whoever made them. Nothing is enforced until somebody
+does it there, and nothing else on the page needs it. It needs `cluster-admin`.
+
+- Every change shows its YAML lines, and which hostnames it opens or cuts off, before it is sent. A
+  policy that somebody changed meanwhile is not touched.
+- **Allow** adds a rule to the policy that blocks the path if that policy covers those pods alone.
+  If it covers others too, such as a `default-deny`, the rule would open the path for them as well;
+  then it makes a policy of its own. Policies only add up, so the two cannot conflict.
+- A policy that came from Helm, Argo CD, Flux or `kubectl apply` can be put back as it was by the
+  next deployment. The page says so where it can tell; make the change in the source too.
+- Only Kubernetes `NetworkPolicy` is evaluated. Cilium's own kinds are named when they could change
+  the answer. Services whose addresses are written by hand are left out.
+- **Remove the installer's policies** shows where an older `install.yaml`, or the isolation switches
+  this page had before, left some.
 
 ## Files
 
@@ -32,7 +49,10 @@ starts. If the log no longer has that line, the page says so, and the tunnel can
   function (tested in `api.test.ts`).
   Route validation is imported from the manager's `src/rules.ts`, so the form and the manager
   can never disagree.
-- `src/index.tsx` — the page, sidebar entry and route.
+- `src/network.ts` — what the cluster's network policies allow, and changes to them as plans
+  (tested in `network.test.ts`).
+- `src/index.tsx` — the page, sidebar entry and route; `src/policies.tsx` — its Network policies
+  tab; `src/ui.tsx` — what both use.
 - `src/headlamp-plugin.d.ts` — the parts of Headlamp's plugin API used here.
 - `build.mjs` / `pluginlib-globals.mjs` — esbuild build mapping React, MUI and the plugin API to
   Headlamp's runtime `pluginLib` global (same toolchain as `do-firewall`: 78 packages, no
