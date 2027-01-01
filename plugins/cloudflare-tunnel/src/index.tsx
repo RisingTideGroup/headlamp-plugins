@@ -143,11 +143,13 @@ function TunnelCard(props: {
 
   const pass = status?.lastPass;
   const waiting = pass?.waiting ?? [];
+  // Cloudflare sees a cloudflared on this tunnel, and ours is at 0: somebody else's serves it.
+  const elseServes = connector?.replicas === 0 && ['healthy', 'degraded'].includes(pass?.tunnel?.status ?? '');
   return (
     <SectionBox title="Cloudflare Tunnel">
       <Stack spacing={1.5}>
         <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap" useFlexGap>
-          {connector ? stateLabel(tunnelState(connector)) : stateLabel('Unknown')}
+          {elseServes ? stateLabel('Running') : connector ? stateLabel(tunnelState(connector)) : stateLabel('Unknown')}
           <Typography variant="body2">
             {pass?.tunnel ? (
               <>
@@ -159,7 +161,7 @@ function TunnelCard(props: {
           </Typography>
           {connector && (
             <Typography variant="body2" color="text.secondary">
-              connectors {connector.ready}/{connector.replicas} ready
+              {elseServes ? 'served by another cloudflared; ours is stopped' : `connectors ${connector.ready}/${connector.replicas} ready`}
             </Typography>
           )}
         </Stack>
@@ -186,10 +188,12 @@ function TunnelCard(props: {
           <Stack key={`${o.namespace}/${o.name}`} direction="row" spacing={1} alignItems="center">
             <Typography variant="body2" sx={{ flexGrow: 1 }}>
               Another tunnel in this cluster: <strong>{o.namespace}/{o.name}</strong> ({o.replicas ? 'running' : 'stopped'})
+              {o.replicas > 0 && !connector?.ready && '. It cannot be stopped while ours is not connected: it may be serving this tunnel.'}
             </Typography>
             <Button
               size="small"
-              disabled={busy}
+              // Which tunnel it runs cannot be seen from here; it may be the only one that serves this one.
+              disabled={busy || (o.replicas > 0 && !connector?.ready)}
               onClick={() =>
                 act(
                   o.replicas
