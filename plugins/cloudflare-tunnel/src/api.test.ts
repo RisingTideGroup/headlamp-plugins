@@ -445,6 +445,15 @@ describe('bringing a tunnel in', () => {
     expect(blocked(limit({ matchLabels: { app: 'other' } }, []))).toEqual([]);
   });
 
+  it("keeps somebody's own cloudflared let in when an older install's Keel policies are updated", async () => {
+    const { request, calls } = fake({});
+    const old = { id: 'keel', title: 'Keel', namespace: 'keel', allows: '', on: true, old: [{ kind: 'NetworkPolicy', name: 'ingress-from-cloudflared' }], missing: [] } as const;
+    await setStackIsolation(request, { ...old, old: [...old.old], missing: [] }, true, ['cloudflare-tunnel', 'cloudflared']);
+    const sent = JSON.stringify(calls);
+    expect(sent).toContain('cloudflare-tunnel');
+    expect(sent).toMatch(/metadata\.name[^}]*cloudflared/);
+  });
+
   it('offers to let a tunnel in where Headlamp was isolated before it came', async () => {
     const policy = stackFor().find(s => s.id === 'headlamp')!.policies.find(p => p.kind === 'NetworkPolicy');
     const { request } = fake({ '/api/v1/namespaces': { items: [{ metadata: { name: 'headlamp' } }] }, '/apis/networking.k8s.io/v1/networkpolicies': { items: [policy] } });

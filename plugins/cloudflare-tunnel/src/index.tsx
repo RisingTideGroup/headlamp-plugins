@@ -1048,6 +1048,8 @@ function CompareDialog({ d, first, onClose }: { d: Data; first: string; onClose:
 function IsolationCard({ d }: { d: Data }) {
   const [shown, setShown] = useState(false);
   const from = tunnelNamespaces(d.connectors ?? []).join(',');
+  // Not knowing where a cloudflared runs, a policy written now could shut it out.
+  const blind = d.connectors === null;
   const [state, setState] = useState<Isolation | null>(null);
   const [denied, setDenied] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1084,7 +1086,7 @@ function IsolationCard({ d }: { d: Data }) {
     missing.length > 0 && (
       <>
         {stateLabel('Blocks a tunnel')}
-        <Button size="small" disabled={busy} onClick={() => void run(name, `Let the tunnels in ${missing.join(' and ')} connect to ${name} too?`, update)}>
+        <Button size="small" disabled={busy || blind} onClick={() => void run(name, `Let the tunnels in ${missing.join(' and ')} connect to ${name} too?`, update)}>
           Let {missing.join(' and ')} in
         </Button>
       </>
@@ -1122,6 +1124,11 @@ function IsolationCard({ d }: { d: Data }) {
             </Button>
           </Box>
         )}
+        {open && blind && (
+          <Alert severity="warning">
+            Which namespaces run a cloudflared could not be read. Isolation can only be turned off until it can: turned on now, it could block a tunnel.
+          </Alert>
+        )}
         {open && denied && <Alert severity="info">{denied}</Alert>}
         {open && !state && !denied && <Loader title="Loading namespaces" />}
         {open && state && (
@@ -1135,7 +1142,7 @@ function IsolationCard({ d }: { d: Data }) {
               <Stack key={n.name} direction="row" spacing={1} alignItems="center">
                 <Switch
                   checked={n.isolated}
-                  disabled={busy}
+                  disabled={busy || (blind && !n.isolated)}
                   onChange={() => toggleApp(n)}
                   inputProps={{ 'aria-label': `Isolate ${n.name}` }}
                 />
@@ -1163,7 +1170,7 @@ function IsolationCard({ d }: { d: Data }) {
                 <Stack key={s.id} direction="row" spacing={1} alignItems="center">
                   <Switch
                     checked={s.on}
-                    disabled={busy || risky || (!s.on && !state.cilium)}
+                    disabled={busy || risky || (!s.on && (blind || !state.cilium))}
                     onChange={() => toggleStack(s, !s.on)}
                     inputProps={{ 'aria-label': `Isolate ${s.title}` }}
                   />
@@ -1182,7 +1189,7 @@ function IsolationCard({ d }: { d: Data }) {
                       : `When on: ${s.allows}`}
                   </Typography>
                   {s.old.length > 0 && (
-                    <Button size="small" disabled={busy || !state.cilium} onClick={() => toggleStack(s, true)}>
+                    <Button size="small" disabled={busy || blind || !state.cilium} onClick={() => toggleStack(s, true)}>
                       Update
                     </Button>
                   )}
