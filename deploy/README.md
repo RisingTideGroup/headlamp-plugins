@@ -76,6 +76,8 @@ data field), so re-applying it never resets what was saved.
 | Account (**required**) | ConfigMap `cloudflare-tunnel-settings`, `CLOUDFLARE_ACCOUNT_ID` | none |
 | Tunnels (**required**): existing ones by id, or names to find/create | same, `TUNNELS` ([format](../backends/cloudflare-tunnel-manager)), or `TUNNEL_ID` / `TUNNEL_NAME` for one | none |
 | Zones a rule may use | same, `TUNNEL_ZONES` (comma-separated) | every zone the token can see |
+| Log collector, such as LogBook | Secret `cloudflare-api`, `LOGS`: `{"url": "https://…", "key": "<API key>"}` | off |
+| `cloudflared` lines to send there | ConfigMap `cloudflare-tunnel-settings`, `LOG_CLOUDFLARED`: `all`, `problems` or `off` | `all` |
 | Reconcile interval | Deployment env `RECONCILE_SECONDS` | `30` |
 | Connector replicas | Deployment `cloudflared`, or Start / Stop | `2` |
 

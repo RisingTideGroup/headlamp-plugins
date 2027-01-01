@@ -12,6 +12,7 @@
 //   POST /api/fix?tunnel=&useCluster=<key>  a difference: make Cloudflare match the TunnelRoutes
 //   POST /api/fix?pointHere=<host>     point a hostname's CNAME at its route's tunnel
 //   POST /api/fix?drop=<key>&drop=…    remove these rules from Cloudflare although every TunnelRoute is gone
+//   POST /api/logs/test                send one event to the log collector, and say what became of it
 //
 // Cloudflare is called with the token saved in Secret `cloudflare-api`; the browser never
 // sees it and api.cloudflare.com (which does not allow browser calls) is reached from here.
@@ -19,9 +20,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CloudflareError, makeCloudflare, type Cloudflare, type Fetch } from './cloudflare.ts'
 import type { Kube } from './kube.ts'
+import type { Shipper } from './logs.ts'
 import type { IngressRule, TunnelResult } from './plan.ts'
 import { routedHostnames, type Fix } from './reconcile.ts'
-import { isAccountId, isTunnelId, parseSettings, type Settings } from './settings.ts'
+import { isAccountId, isTunnelId, parseSettings, type LogState, type Settings } from './settings.ts'
 
 export interface LastPass {
   at: string
@@ -52,9 +54,11 @@ export interface Status {
   tokenSecret: string
   settings: Settings
   lastPass: LastPass | null
+  logs: LogState
 }
 
 export interface ServerDeps {
+  logs: Pick<Shipper, 'state' | 'test'>
   kube: Pick<Kube, 'readSettings' | 'readApiToken'>
   tokenSecretName: string
   lastPass: () => LastPass | null
@@ -76,7 +80,7 @@ export async function status(deps: ServerDeps): Promise<Status> {
   const parsed = parseSettings(await deps.kube.readSettings())
   const tokenSet = (await deps.kube.readApiToken()) !== null
   const missing = [...(tokenSet ? [] : ['the Cloudflare API token']), ...(parsed.ok ? [] : parsed.missing)]
-  return { configured: missing.length === 0, missing, tokenSet, tokenSecret: deps.tokenSecretName, settings: parsed.settings, lastPass: deps.lastPass() }
+  return { configured: missing.length === 0, missing, tokenSet, tokenSecret: deps.tokenSecretName, settings: parsed.settings, lastPass: deps.lastPass(), logs: await deps.logs.state() }
 }
 
 export function makeHandler(deps: ServerDeps) {
@@ -135,6 +139,8 @@ export function makeHandler(deps: ServerDeps) {
         } else await deps.kick({ pointHere: pointHere!.trim().toLowerCase() })
         return status(deps)
       }
+      case 'POST /api/logs/test':
+        return deps.logs.test()
       case 'POST /api/reconcile':
         await deps.kick()
         return status(deps)

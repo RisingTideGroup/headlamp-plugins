@@ -1,6 +1,7 @@
 // The Kubernetes API calls the manager makes, in-cluster, with its own ServiceAccount:
 //   - list TunnelRoutes in its namespace, and write their status;
 //   - read its settings ConfigMap and the Cloudflare API token Secret (both by name);
+//   - read the logs of the pods in its namespace, if they are to be sent to a log collector (logs.ts);
 //   - read and write ONE Secret: the cloudflared tunnel tokens, and, as annotations, what was last
 //     written to each tunnel. Key `token` is the first tunnel's (the bundle's cloudflared reads it)
 //     and never becomes another's: a cloudflared reads its token only when it starts, so that would
@@ -11,7 +12,8 @@
 import { readFileSync } from 'node:fs'
 import type { Fetch } from './cloudflare.ts'
 import type { Base, RouteSpec, RouteStatus } from './plan.ts'
-import { API_SECRET, API_SECRET_KEY, SETTINGS_CONFIGMAP } from './settings.ts'
+import type { LogTarget } from './logs.ts'
+import { API_SECRET, API_SECRET_KEY, badAddress, LOGS_KEY, SETTINGS_CONFIGMAP } from './settings.ts'
 
 export const GROUP = 'tunnel.risingtidegroup.github.io'
 export const VERSION = 'v1alpha1'
@@ -56,6 +58,12 @@ export function inClusterConfig(env: Record<string, string | undefined> = proces
   return { server: `https://${host.includes(':') ? `[${host}]` : host}:${port}`, namespace, tokenFile: `${sa}/token` }
 }
 
+export interface Pod {
+  name: string
+  uid: string
+  containers: { name: string; image: string; restarts: number }[]
+}
+
 interface SecretObject {
   data?: Record<string, string>
   metadata?: { resourceVersion?: string; labels?: Record<string, string>; annotations?: Record<string, string> }
@@ -76,8 +84,8 @@ const madeHere = (s: SecretObject | null): boolean =>
   Object.keys(s?.data ?? {}).length === 0
 
 export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i), readToken = () => readFileSync(cfg.tokenFile, 'utf8').trim()) {
-  async function call<T>(method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; body: T | null }> {
-    const res = await doFetch(`${cfg.server}${path}`, {
+  async function send(method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<Response> {
+    return doFetch(`${cfg.server}${path}`, {
       method,
       headers: {
         authorization: `Bearer ${readToken()}`,
@@ -87,11 +95,15 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
     })
+  }
+
+  const failed = (method: string, path: string, res: Response, parsed: unknown) =>
+    new Error(`kube ${method} ${path.split('?')[0]} failed (${res.status}): ${(parsed as { message?: string } | null)?.message ?? res.statusText}`)
+
+  async function call<T>(method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<{ status: number; body: T | null }> {
+    const res = await send(method, path, body, contentType)
     const parsed = (await res.json().catch(() => null)) as T | null
-    if (!res.ok && res.status !== 404) {
-      const msg = (parsed as { message?: string } | null)?.message ?? res.statusText
-      throw new Error(`kube ${method} ${path} failed (${res.status}): ${msg}`)
-    }
+    if (!res.ok && res.status !== 404) throw failed(method, path, res, parsed)
     return { status: res.status, body: parsed }
   }
 
@@ -179,6 +191,48 @@ export function makeKube(cfg: KubeConfig, doFetch: Fetch = (u, i) => fetch(u, i)
       const b64 = r.status === 404 ? undefined : r.body?.data?.[API_SECRET_KEY]
       const token = b64 ? Buffer.from(b64, 'base64').toString('utf8').trim() : ''
       return token || null
+    },
+
+    /** Where logs go, or null if that is off. The key is never logged. */
+    async readLogTarget(): Promise<LogTarget | null> {
+      const b64 = (await getSecret(API_SECRET))?.data?.[LOGS_KEY]
+      if (!b64) return null
+      let saved: { url?: unknown; key?: unknown }
+      try {
+        saved = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as typeof saved
+      } catch {
+        throw new Error(`key ${LOGS_KEY} of Secret ${API_SECRET} is not JSON`)
+      }
+      const url = String(saved?.url ?? '').trim()
+      const key = String(saved?.key ?? '').trim()
+      const bad = badAddress(url) ?? (/^[\x21-\x7e]+$/.test(key) ? null : 'the API key is missing or has characters that no key has')
+      if (bad) throw new Error(`The log collector: ${bad}`)
+      const lines = (await this.readSettings())?.LOG_CLOUDFLARED
+      return { url, key, cloudflared: lines === 'off' || lines === 'problems' ? lines : 'all' }
+    },
+
+    /** The pods of the manager's own namespace. */
+    async listPods(): Promise<Pod[]> {
+      const r = await call<{ items?: { metadata: { name: string; uid: string }; spec?: { containers?: { name: string; image?: string }[] }; status?: { containerStatuses?: { name: string; restartCount?: number }[] } }[] }>('GET', `/api/v1/namespaces/${ns}/pods`)
+      return (r.body?.items ?? []).map((p) => ({
+        name: p.metadata.name,
+        uid: p.metadata.uid,
+        containers: (p.spec?.containers ?? []).map((c) => ({
+          name: c.name,
+          image: c.image ?? '',
+          restarts: p.status?.containerStatuses?.find((s) => s.name === c.name)?.restartCount ?? 0,
+        })),
+      }))
+    },
+
+    /** A container's log from a time on, each line with its time; `previous`: of the run before its last restart. */
+    async podLog(pod: string, container: string, since: string, limitBytes: number, previous = false): Promise<string> {
+      const q = new URLSearchParams({ container, timestamps: 'true', sinceTime: since, limitBytes: String(limitBytes), ...(previous ? { previous: 'true' } : {}) })
+      const path = `/api/v1/namespaces/${ns}/pods/${encodeURIComponent(pod)}/log?${q}`
+      const res = await send('GET', path)
+      if (res.ok) return res.text()
+      if (res.status === 404) return '' // gone meanwhile
+      throw failed('GET', path, res, await res.json().catch(() => null))
     },
 
     async secretState(name: string): Promise<SecretState> {

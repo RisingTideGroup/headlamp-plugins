@@ -4,9 +4,9 @@
 # runs with), pushes the routes to the tunnels, and creates/deletes the DNS records — its own only.
 #
 # Configured from Headlamp (sidebar → Cloudflare Tunnel), which writes:
-#   Secret    cloudflare-api              CLOUDFLARE_API_TOKEN (write-only from the UI)
+#   Secret    cloudflare-api              CLOUDFLARE_API_TOKEN and, optional, LOGS (write-only from the UI)
 #   ConfigMap cloudflare-tunnel-settings  CLOUDFLARE_ACCOUNT_ID, TUNNELS (or, for one tunnel,
-#                                         TUNNEL_ID | TUNNEL_NAME), TUNNEL_ZONES (optional)
+#                                         TUNNEL_ID | TUNNEL_NAME), TUNNEL_ZONES, LOG_CLOUDFLARED (optional)
 # The bundle ships both EMPTY (no data field), so the people who configure it need only
 # `patch` on these two names, never `create`, and re-applying the bundle never resets what was
 # saved (kubectl apply leaves a field alone that the bundle never set). The manager reads both
@@ -100,7 +100,8 @@ kind: ServiceAccount
 metadata: { name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
 ---
 # Least privilege: read routes and write their status; read its settings and the API token
-# (by name); manage ONE Secret, the cloudflared tokens, by name.
+# (by name); manage ONE Secret, the cloudflared tokens, by name; read the logs of the pods in this
+# namespace, for the log collector set in Headlamp (Kubernetes cannot limit that to cloudflared's).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: { name: cloudflare-tunnel-manager, namespace: cloudflare-tunnel }
@@ -126,6 +127,12 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

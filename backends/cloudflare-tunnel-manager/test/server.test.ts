@@ -22,6 +22,10 @@ function deps(opts: { token?: string | null; settings?: Record<string, string> |
       async readSettings() { return opts.settings === undefined ? { CLOUDFLARE_ACCOUNT_ID: ACCT, TUNNEL_NAME: 'dev' } : opts.settings },
       async readApiToken() { return opts.token === undefined ? 'SECRET-TOKEN' : opts.token },
     },
+    logs: {
+      async state() { return { url: 'https://logs.example.org/x', cloudflared: 'all' as const, lastSentAt: null, error: '', waiting: 0 } },
+      async test() { return { ok: false, message: 'refused', dropped: [] } },
+    },
     tokenSecretName: 'cloudflared-token',
     lastPass: () => null,
     kick: async (fix) => { kicks++; if (fix) fixes.push(fix) },
@@ -87,6 +91,8 @@ test('POST /api/reconcile runs a pass; GET does not', async () => {
     assert.equal((await fetch(`${url}/api/reconcile`)).status, 404)
     assert.equal((await fetch(`${url}/api/reconcile`, { method: 'POST' })).status, 200)
     assert.equal(kicks(), 1)
+    assert.deepEqual(await (await fetch(`${url}/api/logs/test`, { method: 'POST' })).json(), { ok: false, message: 'refused', dropped: [] })
+    assert.equal((await (await fetch(`${url}/api/status`)).json() as { logs: { url: string } }).logs.url, 'https://logs.example.org/x')
   } finally { server.close() }
 })
 

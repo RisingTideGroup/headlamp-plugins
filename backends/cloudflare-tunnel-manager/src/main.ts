@@ -12,11 +12,12 @@
 import { createServer } from 'node:http'
 import { makeCloudflare } from './cloudflare.ts'
 import { inClusterConfig, makeKube, type KubeConfig } from './kube.ts'
+import { makeShipper, type Log } from './logs.ts'
 import { newMemory, reconcile, type Fix } from './reconcile.ts'
 import { makeHandler, type LastPass } from './server.ts'
 import { parseSettings } from './settings.ts'
 
-const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`)
+const print = (m: string) => console.log(`${new Date().toISOString()} ${m}`)
 
 let kubeCfg: KubeConfig
 try {
@@ -26,6 +27,11 @@ try {
   process.exit(2)
 }
 const kube = makeKube(kubeCfg)
+const shipper = makeShipper(kube)
+const log: Log = (m, event) => {
+  print(m)
+  if (event) shipper.note(m, event)
+}
 const tokenSecretName = process.env.TOKEN_SECRET_NAME?.trim() || 'cloudflared-token'
 const everyMs = Math.max(10, Number(process.env.RECONCILE_SECONDS) || 30) * 1000
 
@@ -42,14 +48,14 @@ async function onePass(fix: Fix = {}): Promise<void> {
     const missing = [...(token ? [] : ['the Cloudflare API token']), ...(parsed.ok ? [] : parsed.missing)]
     if (missing.length || !token) {
       const why = `not configured: missing ${missing.join(', ')}`
-      if (why !== lastProblem) log(why)
+      if (why !== lastProblem) print(why)
       lastProblem = why
       last = { at, ok: false, error: why, tunnel: null, tunnels: [], zones: [], routes: 0 }
       return
     }
     const cf = makeCloudflare({ token, accountId: parsed.settings.accountId })
     const r = await reconcile({ ...parsed.settings, tokenSecretName }, cf, kube, log, fix, memory)
-    for (const [name, s] of Object.entries(r.statuses)) if (s.state !== 'Ready') log(`route ${name}: ${s.state} — ${s.message}`)
+    for (const [name, s] of Object.entries(r.statuses)) if (s.state !== 'Ready') log(`route ${name}: ${s.state} — ${s.message}`, { action: `route.${s.state.toLowerCase()}`, outcome: 'failure', severity: 'warning', ongoing: true, resource_type: 'route', resource_id: name })
     lastProblem = ''
     const first = r.tunnels[0]!
     last = {
@@ -60,7 +66,8 @@ async function onePass(fix: Fix = {}): Promise<void> {
     if (r.again) setTimeout(() => void pass(), 5_000)
   } catch (e) {
     const why = (e as Error).message
-    if (why !== lastProblem) log(`reconcile failed: ${why}`)
+    if (why !== lastProblem) print(`reconcile failed: ${why}`)
+    shipper.note(`Nothing was updated: ${why}`, { action: 'pass.failed', outcome: 'failure', severity: 'error', ongoing: true })
     lastProblem = why
     last = { at, ok: false, error: why, tunnel: last?.tunnel ?? null, tunnels: last?.tunnels ?? [], zones: last?.zones ?? [], routes: last?.routes ?? 0 }
   }
@@ -69,12 +76,16 @@ async function onePass(fix: Fix = {}): Promise<void> {
 // One pass at a time: a kick during a pass waits for it, then runs a fresh one.
 let running: Promise<void> = Promise.resolve()
 function pass(fix?: Fix): Promise<void> {
-  running = running.then(() => onePass(fix))
+  running = running.then(async () => {
+    await onePass(fix)
+    shipper.passEnded()
+    void shipper.flush()
+  })
   return running
 }
 
-createServer(makeHandler({ kube, tokenSecretName, lastPass: () => last, kick: pass })).listen(Number(process.env.PORT) || 8080)
+createServer(makeHandler({ kube, logs: shipper, tokenSecretName, lastPass: () => last, kick: pass })).listen(Number(process.env.PORT) || 8080)
 
-log(`cloudflare-tunnel-manager: namespace ${kubeCfg.namespace}, every ${everyMs / 1000}s`)
+log(`cloudflare-tunnel-manager: namespace ${kubeCfg.namespace}, every ${everyMs / 1000}s`, { action: 'manager.started' })
 await pass()
 setInterval(() => void pass(), everyMs)
