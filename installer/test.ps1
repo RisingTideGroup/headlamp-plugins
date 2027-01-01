@@ -452,14 +452,14 @@ spec:
 "@
     Objects $taken
     function New-Process { # what a run picks is gone when it ends
-        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnel = $null; $script:Adopted = $false; $script:Workloads = $usual
+        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnels = @(); $script:Adopted = $null; $script:Shared = $false; $script:Openings = @(); $script:Workloads = $usual
     }
     $theirs = { foreach ($o in "deployment cloudflared $TunnelNs", "secret cloudflared-token $TunnelNs", 'deployment headlamp headlamp', 'service headlamp headlamp') { $k, $n, $ns = $o -split ' '; $m = (Get-Object $k $n $ns).metadata; if ($k -eq 'deployment') { "$($m.uid)/$($m.generation)" } else { $m.resourceVersion } } } # a Deployment's version also moves with its status
     $theirsBefore = & $theirs
     $usual = $Workloads; $Hostname = 'headlamp.example.com'
     foreach ($turn in 'first run', 'second run') {
         New-Process; Run 'y y'
-        if ($turn -eq 'first run') { Assert 'a tunnel token that cannot be read: not adopted, and it says so' (($script:Said -join ' ') -like '*not adopted: its tunnel token cannot be read*') }
+        if ($turn -eq 'first run') { Assert 'a tunnel token that cannot be read: not used, and it says so' (($script:Said -join ' ') -like '*Not used for Headlamp: its tunnel token cannot be read*') }
         Assert "${turn}: installed next to their tunnel" ($script:Said[-1] -like '*Done: https://*' -and ($script:Said -join ' ') -like "*Tunnel already here: $TunnelNs/cloudflared*")
         Same '  theirs untouched' "$(& $theirs)" "$theirsBefore"
         if ($turn -eq 'first run') { $generation = (Get-Object deployment headlamp-cloudflared $TunnelNs).metadata.generation }
@@ -491,7 +491,7 @@ spec:
     Reset-Theirs acct
     foreach ($turn in 'first run', 'second run') {
         New-Process; Run 'y y'; $plan = $script:Said -join "`n"
-        Assert "${turn}: their tunnel is adopted" ($plan.Contains("$TunnelNs/cloudflared. It is adopted") -and $plan.Contains('Tunnel:  old-tunnel') -and $plan.Contains('-Tunnel test is not used') -and $script:Said[-1] -like '*Done: https://*')
+        Assert "${turn}: their tunnel is adopted" ($plan.Contains("$TunnelNs/cloudflared. Headlamp goes on this tunnel") -and $plan.Contains('Tunnel:  old-tunnel') -and $plan.Contains('-Tunnel test is not used') -and $script:Said[-1] -like '*Done: https://*')
         Assert '  no second cloudflared' (-not (Get-Object deployment headlamp-cloudflared $TunnelNs))
         Same '  theirs untouched' "$(& $theirs)" "$script:TheirsBefore"
         Same '  the manager has that tunnel, and keeps its routes' (Get-Settings) "acct $script:TheirId  keep"
@@ -510,10 +510,108 @@ spec:
     $script:Source = 'local'
     foreach ($case in @('acct', 'its routes are in a file'), @('other', 'its tunnel is in another Cloudflare account')) {
         Reset-Theirs $case[0]; Run 'y y'
-        Assert "not adopted: $($case[1])" ($script:Said -join ' ').Contains("It is not adopted: $($case[1])")
+        Assert "not adopted: $($case[1])" ($script:Said -join ' ').Contains("Not used for Headlamp: $($case[1])")
         Assert '  ours runs next to it' ([bool](Get-Object deployment headlamp-cloudflared $TunnelNs))
         Same '  theirs untouched, with a tunnel of our own' "$(Get-Settings) $(& $theirs)" "acct  test  $script:TheirsBefore"
     }
+
+    # --- the same in another namespace: ours is there, stopped, until somebody starts it ---
+    $script:Source = 'cloudflare'
+    function Get-TheirYaml($Name, $Id, $Replicas = 1) {
+        $t = Secret64 "{`"a`":`"acct`",`"t`":`"$Id`",`"s`":`"tunnel-secret`"}"
+        "apiVersion: apps/v1`nkind: Deployment`nmetadata: { name: $Name, namespace: edge }`nspec:`n  replicas: $Replicas`n  selector: { matchLabels: { app: $Name } }`n" +
+        "  template: { metadata: { labels: { app: $Name } }, spec: { containers: [{ name: c, image: 'cloudflare/cloudflared:latest', args: [tunnel, run, --token, $t] }] } }`n---`n"
+    }
+    function Reset-Edge($Yaml) {
+        New-Process
+        foreach ($ns in $TunnelNs, 'headlamp', 'edge') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
+        Objects $Yaml
+    }
+    function Get-Ours { "$((Get-Object deployment cloudflared $TunnelNs).spec.replicas) $(Get-Settings)" }
+    Reset-Edge (Get-TheirYaml old $script:TheirId)
+    $edge = { (Get-Object deployment old edge).metadata | ForEach-Object { "$($_.uid)/$($_.resourceVersion)" } }; $edgeBefore = & $edge
+    Run 'y y'; $plan = $script:Said -join "`n"
+    Assert 'a tunnel in another namespace: Headlamp goes on it' ($plan.Contains('edge/old. Headlamp goes on this tunnel') -and $plan.Contains('Tunnel:  old-tunnel') -and $plan.Contains('installed stopped'))
+    Same '  ours is stopped, the manager has that tunnel' (Get-Ours) "0 acct $script:TheirId  keep"
+    Same '  theirs untouched' (& $edge) $edgeBefore
+    Same '  no new tunnel was asked for' @($script:Calls | Where-Object { $_.Call -like 'POST *' }).Count 0
+    $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=2'
+    New-Process; Run 'y y'
+    Same '  once started, ours stays started' (Get-Ours) "2 acct $script:TheirId  keep"
+    $keep = $WaitSeconds; $WaitSeconds = 0; $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=0'
+    $script:Problems = @('HTTP 502'); New-Process
+    Throws '  no answer through theirs: it says where to look' { Run 'y y' } 'cloudflared: edge/old. If it runs, a network policy'; $WaitSeconds = $keep
+
+    Reset-Edge (Get-TheirYaml old $script:TheirId 0); Run 'y y'
+    Assert 'a stopped one is not used' ($script:Said -join ' ').Contains('Not used for Headlamp: it is stopped')
+    Same '  ours runs on a new tunnel' (Get-Ours) '2 acct  test '
+
+    # Their cloudflared may send only to some other app, and namespace headlamp lets in only some other one.
+    $closed = (Get-TheirYaml old $script:TheirId) + @"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cloudflared-egress, namespace: edge }
+spec:
+  podSelector: { matchLabels: { app: old } }
+  policyTypes: [Egress]
+  egress:
+    - { ports: [{ port: 7844, protocol: UDP }, { port: 443 }], to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8] } }] }
+    - { ports: [{ port: 8080 }], to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: public } }, podSelector: { matchExpressions: [{ key: app, operator: In, values: [api, web] }] } }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: other, namespace: edge }
+spec: { podSelector: { matchLabels: { app: else } }, policyTypes: [Egress] }
+"@
+    $policies = { @((Get-Object networkpolicies -Namespace '*').items | ForEach-Object { Get-Id $_ }) -join ' ' }
+    Reset-Edge $closed; $before = (Get-Object networkpolicy cloudflared-egress edge).metadata.resourceVersion
+    Run 'y n y'; $plan = $script:Said -join "`n"
+    Assert 'a policy keeps theirs from Headlamp: it says which' ($plan.Contains('edge/old may not send to namespace headlamp (edge/cloudflared-egress)') -and $plan.Contains('Not used for Headlamp: network policies keep it from Headlamp'))
+    Same '  on a no, no policy is added and there is a new tunnel' "$(& $policies) $(Get-Ours)" 'edge/cloudflared-egress edge/other 2 acct  test '
+    Reset-Edge $closed; $Yes = $true; Run ''; $Yes = $false
+    Same '  -Yes does not add one either' "$(& $policies) $(Get-Ours)" 'edge/cloudflared-egress edge/other 2 acct  test '
+    Reset-Edge ($closed + "`n---`napiVersion: networking.k8s.io/v1`nkind: NetworkPolicy`nmetadata: { name: default-deny, namespace: headlamp }`nspec: { podSelector: {}, policyTypes: [Ingress] }")
+    Run 'y y y'; $plan = $script:Said -join "`n"
+    Assert '  both sides closed: it says so' $plan.Contains('Headlamp may not hear from edge/old (headlamp/default-deny)')
+    Same '  on a yes, it adds its own' "$(& $policies) $(Get-Ours)" "edge/cloudflared-egress edge/old-to-headlamp edge/other headlamp/default-deny headlamp/headlamp-from-edge-old 0 acct $script:TheirId  keep"
+    New-Process; Run 'y y'
+    Assert '  and the next run finds the way open' (-not ($script:Said -join ' ').Contains('network policies block'))
+    Same '  theirs untouched' (@((Get-Object networkpolicy cloudflared-egress edge).metadata.generation) -join '') 1
+
+    $here = @{ Namespace = 'edge'; NsLabels = @{ 'kubernetes.io/metadata.name' = 'edge' }; Labels = @{ app = 'old' } }
+    $there = @{ Namespace = 'headlamp'; NsLabels = @{ 'kubernetes.io/metadata.name' = 'headlamp'; x = 'true' }; Labels = @{ 'app.kubernetes.io/name' = 'headlamp' } }
+    $case = @(
+        @('no rule', '[]', 'p'), @('everything', '[{}]', ''), @('the port', '[{ ports: [{ port: 4466 }] }]', ''), @('another port', '[{ ports: [{ port: 80 }] }]', 'p'),
+        @('a range', '[{ ports: [{ port: 4000, endPort: 5000 }] }]', ''), @('the port by name', '[{ ports: [{ port: http }] }]', ''), @('UDP only', '[{ ports: [{ port: 4466, protocol: UDP }] }]', 'p'),
+        @('every namespace', '[{ to: [{ namespaceSelector: {} }] }]', ''), @('a label of it', "[{ to: [{ namespaceSelector: { matchLabels: { x: 'true' } } }] }]", ''),
+        @('its own namespace', '[{ to: [{ podSelector: {} }] }]', 'p'), @('other pods there', '[{ to: [{ namespaceSelector: {}, podSelector: { matchLabels: { a: b } } }] }]', 'p'),
+        @('all but one', '[{ to: [{ namespaceSelector: { matchExpressions: [{ key: x, operator: DoesNotExist }] } }] }]', 'p'), @('a second peer', '[{ to: [{ ipBlock: { cidr: 10.0.0.0/8 } }, { namespaceSelector: { matchExpressions: [{ key: x, operator: Exists }] } }] }]', ''))
+    foreach ($c in $case) {
+        $null = Invoke-Kube 'delete', 'networkpolicies', '--all', '-n', 'edge'
+        Objects "apiVersion: networking.k8s.io/v1`nkind: NetworkPolicy`nmetadata: { name: p, namespace: edge }`nspec: { podSelector: { matchLabels: { app: old } }, policyTypes: [Egress], egress: $($c[1]) }"
+        Same "egress to $($c[0])" (@(Get-Blocking Egress $here $there) -join ' ') $c[2]
+    }
+    $null = Invoke-Kube 'delete', 'networkpolicies', '--all', '-n', 'edge'
+    Same 'no policy' @(Get-Blocking Egress $here $there).Count 0
+
+    # Two tunnels, one of them run by two workloads.
+    $second = '99999999-2222-3333-4444-555555555555'
+    $two = (Get-TheirYaml old $script:TheirId) + (Get-TheirYaml old2 $script:TheirId) + (Get-TheirYaml other $second)
+    $Hostname = 'none'
+    Reset-Edge $two; Run 'y 7 2 y'
+    Assert 'several tunnels: listed' ($script:Said -join "`n").Contains('(edge/old, edge/old2)')
+    Same '  the chosen one is used' (Get-Ours) "0 acct $second  keep"
+    Reset-Edge $two; Run 'y new y'
+    Assert '  or none' ((Get-Settings).Trim() -eq '' -and ($script:Said -join ' ').Contains('you chose a new tunnel'))
+    Reset-Edge $two; $Tunnel = $second; $Yes = $true; Run ''
+    Same '  or the one -Tunnel names' (Get-Ours) "0 acct $second  keep"
+    Reset-Edge $two; $Tunnel = ''; Throws '  -Yes does not guess' { Run '' } 'Several tunnels run here'
+    Assert '    nothing installed' (-not (Get-Object deployment cloudflare-tunnel-manager $TunnelNs))
+    $Yes = $false; $Hostname = 'headlamp.example.com'; $Tunnel = 'test'
+
+    Same 'the tunnel of settings with a list' (Get-SetTunnel ([pscustomobject]@{ TUNNEL_ID = 'x'; TUNNELS = '[{"id":"a"},{"name":"b","run":true}]' })) a
+    Same '  of one' (Get-SetTunnel ([pscustomobject]@{ TUNNELS = '[{"name":"b"}]' })) b
+    Same '  of none' (Get-SetTunnel $null) ''
 
     # Every way to hand cloudflared its token.
     foreach ($c in "args: [tunnel, run, --token, '$(Token a1)']", "args: [tunnel, run, '--token=$(Token a1)']", "command: [sh, -c, 'cloudflared tunnel run --token `$T']`n  env: [{ name: T, value: '$(Token a1)' }]",
