@@ -35,6 +35,7 @@ $TokenSecret = 'cloudflared-token'
 $Headlamp = 'headlamp'
 $TheirTunnels = @()                      # what other cloudflareds in the cluster run (Get-TunnelOf)
 $Adopted = $null                         # the one of them that Headlamp goes on (Get-Adoption)
+$Openings = @()                          # network policies to add, so that it reaches Headlamp (Get-Openings)
 $Shared = $false                         # its cloudflared has our Deployment's name and place, so ours is not installed
 
 # --- questions ------------------------------------------------------------------------------
@@ -543,10 +544,91 @@ function Get-Adoption($Token, $Account) {
     if ($n -eq 'new') { foreach ($t in $fit) { $t.Why = 'you chose a new tunnel' }; return }
     $fit | Where-Object { $_.Id -ne $ids[[int]$n - 1] } | ForEach-Object { $_.Why = 'you chose another tunnel' }
     $fit = @($fit | Where-Object { -not $_.Why })
+    if ($Token) {
+        $script:Openings = @(Get-Openings $fit)
+        if ($Openings) {
+            Write-Host "`nHeadlamp would not answer on the tunnel that runs here. As far as this script can tell, network policies block the way:"
+            foreach ($o in $Openings) { Write-Host "  $($o.Closed)" }
+            Write-Host '  It can add these, which open only the way to Headlamp, and change none of yours:'
+            foreach ($o in $Openings) { Write-Host "  NetworkPolicy $(Get-Id $o.Policy)" }
+            $no = 'Headlamp gets a new tunnel instead'; if ($isSet) { $no = 'Headlamp may then not answer' }
+            if ($Yes -or -not (Read-Yes "Add them? (If not, $no.)")) {
+                $script:Openings = @()
+                if (-not $isSet) { foreach ($t in $fit) { $t.Why = 'network policies keep it from Headlamp' }; return }
+                Write-Host "  Not added. $no."
+            }
+        }
+    }
     $script:Adopted = $fit[0]
     if (@($fit | ForEach-Object { $_.Where }) -contains "$TunnelNs/cloudflared" -and -not (Get-Object deployment headlamp-cloudflared $TunnelNs)) {
         $script:Shared = $true; $script:Connector = 'cloudflared'; Set-Workloads
     }
+}
+
+# --- network policies ---------------------------------------------------------------------------
+
+function Test-Selector($Selector, [hashtable]$Labels) {
+    foreach ($p in @($Selector.matchLabels.PSObject.Properties | Where-Object { $_ })) { if ($Labels[$p.Name] -cne $p.Value) { return $false } }
+    foreach ($e in $Selector.matchExpressions) {
+        $has = $Labels.ContainsKey($e.key); $in = $has -and $e.values -ccontains $Labels[$e.key]
+        if (-not $(switch ($e.operator) { In { $in } NotIn { -not $in } Exists { $has } DoesNotExist { -not $has } })) { return $false }
+    }
+    $true
+}
+
+function Get-Labels($Object) { $all = @{}; foreach ($p in @($Object.metadata.labels.PSObject.Properties | Where-Object { $_ })) { $all[$p.Name] = $p.Value }; $all }
+
+# The network policies that keep a pod from sending to (Egress) or hearing from (Ingress) another, on
+# TCP port 4466; none if it may. $Pod and $Peer: Namespace, NsLabels, Labels. Address ranges do not
+# count as a way to a pod: Cilium does not apply them to pods. Cilium's own policies are not looked at.
+function Get-Blocking($Direction, $Pod, $Peer) {
+    $on = @((Get-Object networkpolicies -Namespace $Pod.Namespace).items | Where-Object { $_.spec.policyTypes -contains $Direction -and (Test-Selector $_.spec.podSelector $Pod.Labels) })
+    $side = 'to'; if ($Direction -eq 'Ingress') { $side = 'from' }
+    foreach ($rule in $on | ForEach-Object { $_.spec.($Direction.ToLower()) } | Where-Object { $null -ne $_ }) {
+        $port = -not $rule.ports
+        foreach ($p in $rule.ports) {
+            if ($p.protocol -and $p.protocol -ne 'TCP') { continue }
+            if ($null -eq $p.port -or "$($p.port)" -eq 'http' -or "$($p.port)" -eq '4466' -or ($p.endPort -and [int]$p.port -le 4466 -and [int]$p.endPort -ge 4466)) { $port = $true }
+        }
+        if (-not $port) { continue }
+        if (-not $rule.$side) { return }
+        foreach ($to in $rule.$side) {
+            if ($to.ipBlock) { continue }
+            if ($to.namespaceSelector) { $ns = Test-Selector $to.namespaceSelector $Peer.NsLabels } else { $ns = $Peer.Namespace -eq $Pod.Namespace }
+            if ($ns -and (-not $to.podSelector -or (Test-Selector $to.podSelector $Peer.Labels))) { return }
+        }
+    }
+    $on | ForEach-Object { $_.metadata.name }
+}
+
+# What has to be added for these cloudflareds to reach Headlamp: one policy for each closed side.
+function Get-Openings($Tunnels) {
+    $pods = @{ 'app.kubernetes.io/name' = 'headlamp'; 'app.kubernetes.io/part-of' = 'headlamp-plugins' }
+    $ns = Get-Labels (Get-Object namespace headlamp)
+    $ns['kubernetes.io/metadata.name'] = 'headlamp'; $ns['tunnel.risingtidegroup.github.io/exposable'] = 'true'
+    $ours = @{ Namespace = 'headlamp'; NsLabels = $ns; Labels = $pods }
+    foreach ($t in $Tunnels) {
+        $at, $name = $t.Where -split '/'
+        $theirs = @{ Namespace = $at; NsLabels = Get-Labels (Get-Object namespace $at); Labels = Get-Labels $t.Workload.spec.template }
+        $ports = @(@{ protocol = 'TCP'; port = 4466 })
+        $out = @(Get-Blocking Egress $theirs $ours)
+        if ($out) {
+            $to = @{ namespaceSelector = @{ matchLabels = @{ 'kubernetes.io/metadata.name' = 'headlamp' } }; podSelector = @{ matchLabels = $pods } }
+            @{ Closed = "$($t.Where) may not send to namespace headlamp ($at/$($out -join ", $at/"))"
+                Policy = New-Policy $at "$name-to-headlamp" @{ podSelector = $t.Workload.spec.selector; policyTypes = @('Egress'); egress = @(@{ to = @($to); ports = $ports }) } }
+        }
+        $in = @(Get-Blocking Ingress $ours $theirs)
+        if ($in) {
+            $from = @{ namespaceSelector = @{ matchLabels = @{ 'kubernetes.io/metadata.name' = $at } }; podSelector = $t.Workload.spec.selector }
+            @{ Closed = "Headlamp may not hear from $($t.Where) (headlamp/$($in -join ', headlamp/'))"
+                Policy = New-Policy headlamp "headlamp-from-$at-$name" @{ podSelector = @{ matchLabels = $pods }; policyTypes = @('Ingress'); ingress = @(@{ from = @($from); ports = $ports }) } }
+        }
+    }
+}
+
+function New-Policy($Namespace, $Name, $Spec) {
+    @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; spec = $Spec
+        metadata = @{ name = $Name; namespace = $Namespace; labels = @{ 'app.kubernetes.io/managed-by' = 'headlamp-install' } } }
 }
 
 # --- what the cluster already runs --------------------------------------------------------------
@@ -766,7 +848,7 @@ function Install-Stack {
     $oldKeel = @($all | Where-Object { (Get-ContainerOf $_ 'keel(-image)?') -and -not (Test-Ours $_) })
     $oldIds = @($oldKeel | ForEach-Object { "$($_.kind) $(Get-Id $_)" })
     $script:TheirTunnels = @(foreach ($w in $all | Where-Object { $_.kind -ne 'CronJob' -and (Get-ContainerOf $_ cloudflared) -and -not (Test-Ours $_) }) {
-            $t = Get-TunnelOf $w; $t.Where = Get-Id $w; $t.Stopped = $w.kind -ne 'DaemonSet' -and [int]$w.spec.replicas -eq 0; $t
+            $t = Get-TunnelOf $w; $t.Where = Get-Id $w; $t.Workload = $w; $t.Stopped = $w.kind -ne 'DaemonSet' -and [int]$w.spec.replicas -eq 0; $t
         })
     foreach ($o in $all | Where-Object { $_.kind -eq 'Deployment' -and "$TunnelNs/cloudflare-tunnel-manager", 'keel/keel' -contains (Get-Id $_) }) {
         if (-not (Test-Ours $o) -and $oldIds -notcontains "Deployment $(Get-Id $o)") { throw "Deployment $(Get-Id $o) is not from this bundle, and ours needs that name; nothing was installed" }
@@ -784,6 +866,7 @@ function Install-Stack {
         else { Write-Host "  Tunnel already here: $($t.Where). Headlamp goes on this tunnel. It keeps running as it is, with its routes." }
     }
     if ($Adopted -and $Tunnel -and $Adopted.Name, $Adopted.Id -notcontains $Tunnel) { Write-Host "  -Tunnel $Tunnel is not used." }
+    foreach ($o in $Openings) { Write-Host "  Adds NetworkPolicy $(Get-Id $o.Policy), which lets that cloudflared reach Headlamp." }
     if ($Shared) { Write-Host '  No second cloudflared is installed.' }
     elseif ($Adopted -and -not (Get-Object deployment $Connector $TunnelNs)) { Write-Host "  Our own cloudflared for it is installed stopped. Start Tunnel in Headlamp starts it." }
     if ($Connector -ne 'cloudflared') { Write-Host "  The name cloudflared is taken in namespace $TunnelNs, so ours is Deployment $Connector." }
@@ -832,6 +915,7 @@ function Install-Stack {
         Write-Host "`nInstalled. To open Headlamp: kubectl -n headlamp port-forward svc/$Headlamp 4466"
         return
     }
+    foreach ($o in $Openings) { $null = Invoke-Kube 'apply', '-f', '-' -InputText ($o.Policy | ConvertTo-Json -Depth 15 -Compress) }
     Publish-Headlamp $p
     Write-Host 'Waiting for every workload ...'
     try { Wait-Rollouts $Workloads } catch { throw "https://$($p.Name) is published, but: $_" }

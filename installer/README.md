@@ -42,7 +42,7 @@ bundle changed. A new build of the Headlamp image needs
 
 ## On a cluster that already runs other things
 
-It restricts nothing: no network policies, no Pod Security level. It goes into the namespaces `headlamp`,
+It restricts nothing: no network policies that close anything, no Pod Security level. It goes into the namespaces `headlamp`,
 `cloudflare-tunnel` and `keel` even if they exist and have other apps in them, and leaves those apps alone.
 Where a name is taken, ours uses another, because two objects of one kind cannot share a name in a namespace:
 
@@ -87,7 +87,10 @@ names; `new` makes a new one.
 - **Ours is installed stopped**, or not at all if theirs is Deployment `cloudflare-tunnel/cloudflared`. Cloudflare
   sends requests to any `cloudflared` of a tunnel, so once you start ours, every app on the tunnel must allow ingress
   from namespace `cloudflare-tunnel`; a network policy that admits only theirs blocks ours.
-- **Theirs must reach namespace `headlamp`.** If a network policy stops it, the last step says Headlamp does not answer.
+- **Theirs must reach Headlamp.** If network policies block that, the script names them and asks whether to add one for
+  each closed side, `<name>-to-headlamp` beside theirs and `headlamp-from-<namespace>-<name>`, which open only that way.
+  Yours are not changed. On a no, and with `-Yes`, Headlamp gets a new tunnel. It reads Kubernetes network policies, not
+  Cilium's own; if something else blocks the way, the last step says that Headlamp does not answer.
 - **It makes a new tunnel, and says why,** if the one that runs is stopped, keeps its routes in a file of its own, or is
   in another Cloudflare account than the hostname's. With `-Hostname none` it cannot ask Cloudflare where the routes
   are; the manager checks that once it has a token.

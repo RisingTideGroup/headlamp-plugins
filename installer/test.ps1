@@ -452,7 +452,7 @@ spec:
 "@
     Objects $taken
     function New-Process { # what a run picks is gone when it ends
-        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnels = @(); $script:Adopted = $null; $script:Shared = $false; $script:Workloads = $usual
+        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnels = @(); $script:Adopted = $null; $script:Shared = $false; $script:Openings = @(); $script:Workloads = $usual
     }
     $theirs = { foreach ($o in "deployment cloudflared $TunnelNs", "secret cloudflared-token $TunnelNs", 'deployment headlamp headlamp', 'service headlamp headlamp') { $k, $n, $ns = $o -split ' '; $m = (Get-Object $k $n $ns).metadata; if ($k -eq 'deployment') { "$($m.uid)/$($m.generation)" } else { $m.resourceVersion } } } # a Deployment's version also moves with its status
     $theirsBefore = & $theirs
@@ -545,6 +545,54 @@ spec:
     Reset-Edge (Get-TheirYaml old $script:TheirId 0); Run 'y y'
     Assert 'a stopped one is not used' ($script:Said -join ' ').Contains('Not used for Headlamp: it is stopped')
     Same '  ours runs on a new tunnel' (Get-Ours) '2 acct  test '
+
+    # Their cloudflared may send only to some other app, and namespace headlamp lets in only some other one.
+    $closed = (Get-TheirYaml old $script:TheirId) + @"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: cloudflared-egress, namespace: edge }
+spec:
+  podSelector: { matchLabels: { app: old } }
+  policyTypes: [Egress]
+  egress:
+    - { ports: [{ port: 7844, protocol: UDP }, { port: 443 }], to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8] } }] }
+    - { ports: [{ port: 8080 }], to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: public } }, podSelector: { matchExpressions: [{ key: app, operator: In, values: [api, web] }] } }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: other, namespace: edge }
+spec: { podSelector: { matchLabels: { app: else } }, policyTypes: [Egress] }
+"@
+    $policies = { @((Get-Object networkpolicies -Namespace '*').items | ForEach-Object { Get-Id $_ }) -join ' ' }
+    Reset-Edge $closed; $before = (Get-Object networkpolicy cloudflared-egress edge).metadata.resourceVersion
+    Run 'y n y'; $plan = $script:Said -join "`n"
+    Assert 'a policy keeps theirs from Headlamp: it says which' ($plan.Contains('edge/old may not send to namespace headlamp (edge/cloudflared-egress)') -and $plan.Contains('Not used for Headlamp: network policies keep it from Headlamp'))
+    Same '  on a no, no policy is added and there is a new tunnel' "$(& $policies) $(Get-Ours)" 'edge/cloudflared-egress edge/other 2 acct  test '
+    Reset-Edge $closed; $Yes = $true; Run ''; $Yes = $false
+    Same '  -Yes does not add one either' "$(& $policies) $(Get-Ours)" 'edge/cloudflared-egress edge/other 2 acct  test '
+    Reset-Edge ($closed + "`n---`napiVersion: networking.k8s.io/v1`nkind: NetworkPolicy`nmetadata: { name: default-deny, namespace: headlamp }`nspec: { podSelector: {}, policyTypes: [Ingress] }")
+    Run 'y y y'; $plan = $script:Said -join "`n"
+    Assert '  both sides closed: it says so' $plan.Contains('Headlamp may not hear from edge/old (headlamp/default-deny)')
+    Same '  on a yes, it adds its own' "$(& $policies) $(Get-Ours)" "edge/cloudflared-egress edge/old-to-headlamp edge/other headlamp/default-deny headlamp/headlamp-from-edge-old 0 acct $script:TheirId  keep"
+    New-Process; Run 'y y'
+    Assert '  and the next run finds the way open' (-not ($script:Said -join ' ').Contains('network policies block'))
+    Same '  theirs untouched' (@((Get-Object networkpolicy cloudflared-egress edge).metadata.generation) -join '') 1
+
+    $here = @{ Namespace = 'edge'; NsLabels = @{ 'kubernetes.io/metadata.name' = 'edge' }; Labels = @{ app = 'old' } }
+    $there = @{ Namespace = 'headlamp'; NsLabels = @{ 'kubernetes.io/metadata.name' = 'headlamp'; x = 'true' }; Labels = @{ 'app.kubernetes.io/name' = 'headlamp' } }
+    $case = @(
+        @('no rule', '[]', 'p'), @('everything', '[{}]', ''), @('the port', '[{ ports: [{ port: 4466 }] }]', ''), @('another port', '[{ ports: [{ port: 80 }] }]', 'p'),
+        @('a range', '[{ ports: [{ port: 4000, endPort: 5000 }] }]', ''), @('the port by name', '[{ ports: [{ port: http }] }]', ''), @('UDP only', '[{ ports: [{ port: 4466, protocol: UDP }] }]', 'p'),
+        @('every namespace', '[{ to: [{ namespaceSelector: {} }] }]', ''), @('a label of it', "[{ to: [{ namespaceSelector: { matchLabels: { x: 'true' } } }] }]", ''),
+        @('its own namespace', '[{ to: [{ podSelector: {} }] }]', 'p'), @('other pods there', '[{ to: [{ namespaceSelector: {}, podSelector: { matchLabels: { a: b } } }] }]', 'p'),
+        @('all but one', '[{ to: [{ namespaceSelector: { matchExpressions: [{ key: x, operator: DoesNotExist }] } }] }]', 'p'), @('a second peer', '[{ to: [{ ipBlock: { cidr: 10.0.0.0/8 } }, { namespaceSelector: { matchExpressions: [{ key: x, operator: Exists }] } }] }]', ''))
+    foreach ($c in $case) {
+        $null = Invoke-Kube 'delete', 'networkpolicies', '--all', '-n', 'edge'
+        Objects "apiVersion: networking.k8s.io/v1`nkind: NetworkPolicy`nmetadata: { name: p, namespace: edge }`nspec: { podSelector: { matchLabels: { app: old } }, policyTypes: [Egress], egress: $($c[1]) }"
+        Same "egress to $($c[0])" (@(Get-Blocking Egress $here $there) -join ' ') $c[2]
+    }
+    $null = Invoke-Kube 'delete', 'networkpolicies', '--all', '-n', 'edge'
+    Same 'no policy' @(Get-Blocking Egress $here $there).Count 0
 
     # Two tunnels, one of them run by two workloads.
     $second = '99999999-2222-3333-4444-555555555555'
