@@ -24,9 +24,8 @@ Mac or Linux, use PowerShell 7: `pwsh -File headlamp-install.ps1`.
    public address and the VPC's NAT gateway to the control-plane firewall. Existing entries stay.
    If the firewall is off, it offers to turn it on with those two addresses; a no leaves it off
    (Headlamp's **DO Firewall** page can turn it on later). Skipped without a token.
-3. Checks before changing the cluster: admin rights, Cilium, a ready node, nobody else's apps in
-   the namespaces `headlamp`, `cloudflare-tunnel` and `keel`, the hostname's Cloudflare zone, and that no other
-   cluster has the tunnel's name.
+3. Checks before changing the cluster: admin rights, a ready node, what is there already (see below),
+   the hostname's Cloudflare zone, and that no other cluster has the tunnel's name.
 4. Installs, and generates Keel's webhook password.
 5. Publishes the hostname: the tunnel manager creates the tunnel and the DNS record.
 6. Waits until Cloudflare answers for the URL. It asks the zone's nameservers and Cloudflare directly,
@@ -41,9 +40,57 @@ settings and Keel's password, a stopped tunnel stays stopped, and nothing restar
 bundle changed. A new build of the Headlamp image needs
 `kubectl -n headlamp rollout restart deploy/headlamp`.
 
-On a cluster that already runs other things, it touches only those three namespaces and the
-bundle's own cluster-wide objects. A Headlamp, `cloudflared` or Keel elsewhere stays, and runs
-next to these.
+## On a cluster that already runs other things
+
+It restricts nothing: no network policies, no Pod Security level. It goes into the namespaces `headlamp`,
+`cloudflare-tunnel` and `keel` even if they exist and have other apps in them, and leaves those apps alone.
+Where a name is taken, ours uses another, because two objects of one kind cannot share a name in a namespace:
+
+| Taken | Ours |
+|---|---|
+| Deployment `cloudflared` or Secret `cloudflared-token` | none if that tunnel can be adopted (see below), else `headlamp-cloudflared`; `headlamp-cloudflared-token` |
+| Deployment or Service `headlamp` | `rtg-headlamp` |
+
+On such a cluster, apply newer bundles with this script, not with `kubectl apply`, which would use the usual names.
+Two things are shared: if `cloudflare-tunnel` has its own Secret `cloudflare-api` or ConfigMap
+`cloudflare-tunnel-settings`, ours adds its keys to it (and replaces `CLOUDFLARE_API_TOKEN` if it has one).
+The script stops only if a Deployment `keel/keel` is not Keel, or `cloudflare-tunnel-manager` is not ours.
+
+**An older Keel, in any namespace, is replaced by ours.** Before the last question, the script shows
+which Keel it found, which apps it updates, and what does not carry over. `-Yes` replaces it without
+asking. On a yes it:
+
+1. saves the old Deployment, and the Service and cluster-wide rights it will delete, to `old-keel-<context>-<time>.json` in the
+   current folder (it can contain passwords);
+2. stops the old Keel first, because two Keels restart an app twice per release;
+3. gives ours the access the old one had to each app that follows Keel, and to its pull secrets, by
+   name (the same Role that Headlamp's **Auto-updates (Keel)** page keeps). Apps' own `keel.sh/*`
+   settings are not changed, and no app restarts;
+4. keeps the old webhook user and password;
+5. installs ours, and deletes the old one once ours runs. Only one that is itself called `keel/keel`
+   has to go before ours is installed.
+
+Ours always wants the user and password for webhooks, and answers at
+`http://keel.keel.svc.cluster.local:9300`; the script says so if that was another address. Our build has
+no Helm provider, chat bots, outside notifiers, Pub/Sub or AWS/Google registry logins. It cannot replace
+a Keel that shares its Deployment with another container, and stops before changing the cluster.
+
+To bring back the old Keel, pause ours on the Keel page, then `kubectl apply -f old-keel-....json`. If the old
+one was itself called `keel/keel`, delete ours first: `kubectl -n keel delete deployment/keel service/keel`.
+
+**A `cloudflared` Deployment already in namespace `cloudflare-tunnel` is adopted.** It keeps running as it
+is and ours is not installed: its tunnel becomes the cluster's tunnel, and Headlamp's hostname is added to
+it. Its other routes and DNS records stay as they are (`TUNNEL_ADOPT=keep`); Headlamp > **Cloudflare Tunnel**
+lists them and can import them as rules. The script reads the tunnel's id from that Deployment's tunnel
+token, and never prints or stores the token. `-Tunnel` is then not used.
+
+It cannot adopt a tunnel whose routes are in a file of its own, one in another Cloudflare account than the
+hostname's, or any if the cluster is already set to another tunnel. It then says why, and ours runs next to it.
+With `-Hostname none` it cannot ask Cloudflare where the routes are; the manager checks that once it has a token.
+
+**Any other Cloudflare Tunnel keeps running next to ours**, in any namespace. Headlamp > **Cloudflare Tunnel**
+can take one over with its routes. An app whose namespace has network policies of its own must allow ingress from
+namespace `cloudflare-tunnel`; a policy that admits only the old tunnel's namespace blocks ours.
 
 ## Tokens
 
@@ -54,7 +101,7 @@ Typed at a hidden prompt or taken from the environment; never a parameter, never
 | `CLOUDFLARE_API_TOKEN` | Account: Cloudflare Tunnel Edit; Zone: Zone Read, DNS Edit | In Secret `cloudflare-api`, for the tunnel manager |
 | `DIGITALOCEAN_ACCESS_TOKEN` | `kubernetes:read`, `kubernetes:update`, `nat_gateway:read` | No |
 
-A tunnel token is not needed: the manager creates the tunnel and writes that token itself.
+A tunnel token is not needed: the manager gets it from Cloudflare.
 
 ## Parameters
 

@@ -29,6 +29,15 @@ Same 'no such kubectl' (Find-Kubectl no-such-program) ''
 Same 'a program that is not kubectl' (Find-Kubectl etcd) ''
 # The real HTTP call, to a server that answers as Cloudflare does: once with an error, once well.
 function Get-Port { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $l.LocalEndpoint.Port; $l.Stop() }
+# A job counts as running before its code does, so wait for the port itself.
+function Wait-Listening($Port, $Kind) {
+    for ($i = 0; $i -lt 240; $i++) {
+        $net = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+        if (@($net."GetActive${Kind}Listeners"() | Where-Object { $_.Port -eq $Port })) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "FAILED: nothing listens on $Kind port $Port"
+}
 $web = Get-Port
 $job = Start-Job -ArgumentList $web {
     param($port)
@@ -41,8 +50,7 @@ $job = Start-Job -ArgumentList $web {
         $io.Write($out, 0, $out.Length); $io.Flush(); Start-Sleep -Milliseconds 200; $c.Close()
     }
 }
-for ($i = 0; $i -lt 40 -and $job.State -ne 'Running'; $i++) { Start-Sleep -Milliseconds 250 }
-Start-Sleep 2
+Wait-Listening $web Tcp
 $e = $null; try { & $realApi "http://127.0.0.1:$web" 'my-token' GET '/user?x=1' } catch { $e = $_.Exception }
 Same 'HTTP error' $e.Message "GET 127.0.0.1:$web/user: HTTP 403 Authentication error"
 Same 'its status' $e.Data['Status'] 403
@@ -65,8 +73,7 @@ $job = Start-Job -ArgumentList $dns {
         $null = $u.Send([byte[]]$a, $a.Length, $from)
     }
 }
-for ($i = 0; $i -lt 40 -and $job.State -ne 'Running'; $i++) { Start-Sleep -Milliseconds 250 }
-Start-Sleep 2
+Wait-Listening $dns Udp
 Same 'address from the nameserver' ((Resolve-At h.example.com 127.0.0.1 $dns).Addresses -join ' ') 192.0.2.200
 $none = Resolve-At new.example.com 127.0.0.1 $dns
 Assert 'a name it does not have yet' ($none -and -not $none.Addresses)
@@ -144,11 +151,11 @@ try {
     }
     function Start-Sleep {
         if (-not $script:Controllers) { return }
-        foreach ($w in $Workloads) {
-            $ns, $name = $w -split '/'; $d = Get-Object deployment $name $ns; $n = [int]$d.spec.replicas
+        foreach ($w in $Workloads + 'ops/keel') {
+            $ns, $name = $w -split '/'; $d = Get-Object deployment $name $ns; if (-not $d) { continue }; $n = [int]$d.spec.replicas
             Set-Status deployment $ns $name @{ observedGeneration = $d.metadata.generation; replicas = $n; updatedReplicas = $n; readyReplicas = $n; availableReplicas = $n }
         }
-        $ready = (Get-Object secret cloudflare-api $TunnelNs).data.CLOUDFLARE_API_TOKEN -and (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data.TUNNEL_NAME
+        $ready = (Get-Object secret cloudflare-api $TunnelNs).data.CLOUDFLARE_API_TOKEN -and "$((Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data | ForEach-Object { $_.TUNNEL_NAME; $_.TUNNEL_ID })".Trim()
         if ($ready) { foreach ($r in (Get-Object tunnelroutes -Namespace $TunnelNs).items) { Set-Status tunnelroute $TunnelNs $r.metadata.name @{ state = 'Ready'; message = 'ok' } } }
     }
     function Invoke-Api($Base, $Token, $Method, $Path, $Body) {
@@ -161,6 +168,7 @@ try {
             'PUT /kubernetes/clusters/c1' { $script:Firewall = $Body.control_plane_firewall.allowed_addresses; $script:On = $Body.control_plane_firewall.enabled; @{} }
             'GET /vpc_nat_gateways*' { @{ vpc_nat_gateways = @((& $gw $script:NatVpc 192.0.2.10), (& $gw v2 192.0.2.99)) } }
             'GET /zones*' { @{ result = @(@{ name = 'example.com'; name_servers = @('127.0.0.1', '127.0.0.1'); account = @{ id = 'acct'; name = 'Acme' } }) } }
+            "GET /accounts/acct/cfd_tunnel/$($script:TheirId)" { @{ result = @{ id = $script:TheirId; name = 'old-tunnel'; config_src = $script:Source } } }
             'GET /accounts/acct/cfd_tunnel*name=taken*' { @{ result = @(@{ name = 'taken' }) } }
             'GET /accounts/acct/cfd_tunnel*' { @{ result = @() } }
             default { throw "no such call: $_" }
@@ -190,25 +198,19 @@ try {
     Same 'outside calls before the cluster was confirmed' $script:Calls.Count 0
     Refused 'firewall declined' 'y n' 'Stopped'
     Same 'firewall writes without a yes' (Calls 'PUT /kubernetes/clusters/c1').Count 0
-    Refused 'no Cilium' 'y y' 'Cilium'
+    Refused 'no nodes yet' 'y y' 'No node is ready'
     Same 'firewall list' ($script:Firewall -join ' ') '192.0.2.50/32 192.0.2.10/32 192.0.2.77/32'
 
     # A firewall that is off: offered, and only turned on by a yes.
     $script:On = $false; $script:Firewall = @(); $script:Calls = @()
-    Refused 'firewall left off' 'y n' 'Cilium'
-    $Yes = $true; Refused 'firewall left off by -Yes' '' 'Cilium'; $Yes = $false
-    $script:NatVpc = 'v9'; Refused 'isolated nodes without a NAT gateway' 'y' 'Cilium'; $script:NatVpc = 'v1'
+    Refused 'firewall left off' 'y n' 'No node is ready'
+    $Yes = $true; Refused 'firewall left off by -Yes' '' 'No node is ready'; $Yes = $false
+    $script:NatVpc = 'v9'; Refused 'isolated nodes without a NAT gateway' 'y' 'No node is ready'; $script:NatVpc = 'v1'
     Assert '  and it says why' (($script:Said -join ' ') -like '*would cut them off*')
     Same '  firewall writes' (Calls 'PUT /kubernetes/clusters/c1').Count 0
-    Refused 'firewall turned on' 'y y' 'Cilium'
+    Refused 'firewall turned on' 'y y' 'No node is ready'
     Same '  now' "$script:On $($script:Firewall -join ' ')" 'True 192.0.2.10/32 192.0.2.77/32'
     $Context = 'viewer'; Throws 'not an admin' { Run 'y' } 'not a cluster admin'; $Context = 'test'
-    $crd = @{ apiVersion = 'apiextensions.k8s.io/v1'; kind = 'CustomResourceDefinition'; metadata = @{ name = 'ciliumnetworkpolicies.cilium.io' }
-        spec = @{ group = 'cilium.io'; scope = 'Namespaced'; names = @{ kind = 'CiliumNetworkPolicy'; plural = 'ciliumnetworkpolicies'; singular = 'ciliumnetworkpolicy' }
-            versions = @(@{ name = 'v2'; served = $true; storage = $true; schema = @{ openAPIV3Schema = @{ type = 'object'; 'x-kubernetes-preserve-unknown-fields' = $true } } }) } }
-    $null = Invoke-Kube 'apply', '-f', '-' -InputText ($crd | ConvertTo-Json -Depth 10)
-    $null = Invoke-Kube 'wait', '--for=condition=Established', '--timeout=60s', 'crd/ciliumnetworkpolicies.cilium.io'
-    Refused 'no nodes' 'y' 'No node is ready'
     $null = Invoke-Kube 'create', '-f', '-' -InputText '{"apiVersion":"v1","kind":"Node","metadata":{"name":"n1"}}'
     Set-Status node '' n1 @{ conditions = @(@{ type = 'Ready'; status = 'True' }) }
     $Hostname = 'headlamp.elsewhere.com'; Refused 'foreign zone' 'y' 'no Cloudflare zone'; $Hostname = 'headlamp.example.com'
@@ -216,9 +218,12 @@ try {
     Refused 'final no' 'y n' 'Stopped'
 
     $null = Invoke-Kube 'create', 'namespace', 'keel'
-    $null = Invoke-Kube 'create', 'deployment', 'other-app', '--image=x', '-n', 'keel'
-    Refused 'other apps in our namespaces' 'y' 'Deployment other-app'
-    $null = Invoke-Kube 'delete', 'deployment/other-app', '-n', 'keel'
+    $null = Invoke-Kube 'create', 'deployment', 'keel', '--image=x', '-n', 'keel'
+    Refused 'something else called keel/keel' 'y' 'ours needs that name'
+    $null = Invoke-Kube 'delete', 'deployment/keel', '-n', 'keel'
+    $null = Invoke-Kube 'create', 'deployment', 'both', '--image=keelhq/keel:0.19.1', '--image=x', '-n', 'default'
+    Refused 'a Keel that shares its pod' 'y' 'Deployment default/both runs Keel'
+    $null = Invoke-Kube 'delete', 'deployment/both', '-n', 'default'
 
     # --- installs ---
     # First what a run of the former .exe left when it stopped: the bundle, applied server-side, and
@@ -265,15 +270,268 @@ try {
     $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
     Same 'settings kept' "$($set.TUNNEL_NAME) $($set.CLOUDFLARE_ACCOUNT_ID)" 'test acct'
 
-    # Somebody else's Keel is not touched.
-    $null = Invoke-Kube 'label', 'deployment/keel', '-n', 'keel', 'app.kubernetes.io/part-of-'
-    Throws 'another Keel' { Run 'y' } 'not from this bundle'
+    # --- a cluster with a Keel and a tunnel of its own ---
+    function Objects($Yaml) { $null = Invoke-Kube 'apply', '-f', '-' -InputText $Yaml }
+    function Secret64($Text) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text)) }
+    function Get-Login { $d = (Get-Object secret keel-auth keel).data; "$(ConvertFrom-Base64 $d.BASIC_AUTH_USER):$(ConvertFrom-Base64 $d.BASIC_AUTH_PASSWORD)" }
+    function Get-Workload($Kind, $Ns, $Name, $Image, $Annotations = '{}') {
+        "apiVersion: apps/v1`nkind: $Kind`nmetadata: { name: $Name, namespace: $Ns, annotations: $Annotations }`nspec:`n  selector: { matchLabels: { app: $Name } }`n" +
+        "  template: { metadata: { labels: { app: $Name } }, spec: { imagePullSecrets: [{ name: pull }, { name: other }], containers: [{ name: c, image: '$Image' }] } }`n---`n"
+    }
+    $follow = "{ keel.sh/policy: force, keel.sh/matchTag: 'true' }"
+    foreach ($ns in 'ops', 'apps', 'edge') { $null = Invoke-Kube 'create', 'namespace', $ns }
+    Objects ((Get-Workload Deployment apps web 'ghcr.io/acme/web:main' $follow) + (Get-Workload Deployment apps api 'ghcr.io/acme/api:main' $follow) +
+        (Get-Workload Deployment apps idle 'x' '{ keel.sh/policy: never }') + (Get-Workload StatefulSet apps db 'ghcr.io/acme/db:1' $follow) +
+        (Get-Workload Deployment edge cf 'cloudflare/cloudflared:2026.1.0'))
+    $apps = { foreach ($n in 'web', 'api', 'idle') { (Get-Object deployment $n apps).metadata.resourceVersion } ; (Get-Object deployment cf edge).metadata.resourceVersion }
+    $appsBefore = & $apps
+    # What the old Keel may do: not app api, and not pull secret "other". In another namespace first.
+    $rights = @"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: old-keel, namespace: apps }
+rules:
+  - { apiGroups: [apps], resources: [deployments, statefulsets], resourceNames: [web, idle, db], verbs: [get, update] }
+  - { apiGroups: [''], resources: [secrets], resourceNames: [pull], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: old-keel, namespace: apps }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: old-keel }
+subjects: [{ kind: ServiceAccount, name: keel, namespace: ops }]
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: login, namespace: ops }
+data: { user: $(Secret64 hook), password: $(Secret64 old-password) }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keel-hooks, namespace: ops }
+spec: { selector: { app: keel }, ports: [{ port: 80, targetPort: 9300 }] }
+---
+"@
+    $oldKeelYaml = @"
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keel, namespace: ops }
+spec:
+  selector: { matchLabels: { app: keel } }
+  template:
+    metadata: { labels: { app: keel } }
+    spec:
+      serviceAccountName: keel
+      containers:
+        - name: keel
+          image: ghcr.io/keel-hq/keel:0.22.4@sha256:$('0' * 64)
+          env:
+            - { name: POLL, value: 'true' }
+            - { name: HELM3_PROVIDER, value: 'false' }
+            - { name: SLACK_BOT_TOKEN, value: xoxb-secret }
+            - { name: BASIC_AUTH_USER, valueFrom: { secretKeyRef: { name: login, key: user } } }
+            - { name: BASIC_AUTH_PASSWORD, valueFrom: { secretKeyRef: { name: login, key: password } } }
+"@
+    Objects "$rights`n$oldKeelYaml"
+    Set-Status deployment ops keel @{ replicas = 1 }
+    $null = Invoke-Kube 'delete', 'namespace/keel', '--wait=false' # no controllers, so it goes only by finalizing it
+    $gone = Get-Object namespace keel; $gone.spec.finalizers = @()
+    foreach ($o in 'deployment/keel', 'service/keel', 'secret/keel-auth') { $null = Invoke-Kube 'delete', $o, '-n', 'keel' }
+    $null = Invoke-Kube 'replace', '--raw', '/api/v1/namespaces/keel/finalize', '-f', '-' -InputText ($gone | ConvertTo-Json -Depth 10 -Compress)
+
+    Push-Location $dir
+    Throws 'replacing the old Keel declined' { Run 'y n' } 'Stopped'
+    Same '  it still runs' (Get-Object deployment keel ops).spec.replicas 1
+    $plan = $script:Said -join "`n"
+    foreach ($want in 'REPLACES the Keel that runs here: ops/keel (ghcr.io/keel-hq/keel:0.22.4', 'which ours will update: apps/web, apps/db', 'neither will ours: apps/api',
+        'user and password of ops/keel are kept', 'Service ops/keel-hooks (port 80, ClusterIP)', 'does not take over: SLACK_BOT_TOKEN.', 'Tunnel already here: edge/cf') { Assert "  it says: $want" $plan.Contains($want) }
+    foreach ($s in 'old-password', 'xoxb-secret') { Assert "  $s not printed" (-not $plan.Contains($s)) }
+
+    # Ours does not come up: the old one is stopped but still there, and the next run finishes.
+    $script:Controllers = $false; Set-Status deployment ops keel @{ replicas = 0 }; $WaitSeconds = 0
+    Throws 'our Keel does not start' { Run 'y y' } 'Not running after'
+    Same '  the old one is stopped, not deleted' (Get-Object deployment keel ops).spec.replicas 0
+    $script:Controllers = $true; $WaitSeconds = $keep
+    Set-Status deployment ops keel @{ replicas = 1 }
+    Run 'y y'
+    Assert 'the old Keel is gone, ours runs' (-not (Get-Object deployment keel ops) -and (Test-Ours (Get-Object deployment keel keel)))
+    Same 'its webhook login is kept' (Get-Login) 'hook:old-password'
+    Same 'apps and the other tunnel untouched' "$(& $apps)" "$appsBefore"
+    $may = { foreach ($t in @('update', 'apps', 'deployments', 'web'), @('update', 'apps', 'deployments', 'api'), @('update', 'apps', 'statefulsets', 'db'), @('get', '', 'secrets', 'pull'), @('get', '', 'secrets', 'other')) {
+            Test-Access keel/keel $t[0] $t[1] $t[2] apps $t[3] } }
+    Same 'ours may do what the old one could, and no more' (& $may) 'True False True True False'
+    $role = Get-Object role keel-auto-update apps
+    Same "the Role is the Keel page's" "$($role.metadata.labels.'app.kubernetes.io/managed-by') $($role.rules.resourceNames -join ' ')" 'headlamp-keel pull web'
+    $file = @(Get-ChildItem $dir -Filter 'old-keel-test-*.json' | Sort-Object LastWriteTime)[0].FullName
+    $null = Invoke-Kube 'apply', '--dry-run=server', '-f', $file
+    Assert 'the saved file can be applied' $true
+
+    # The old one in our namespace, under our names, with rights to everything and its login applied as
+    # part of a file; its settings come from a whole Secret.
+    foreach ($o in 'deployment/keel', 'service/keel', 'secret/keel-auth') { $null = Invoke-Kube 'delete', $o, '-n', 'keel' }
+    $null = Invoke-Kube 'delete', 'role,rolebinding', '--all', '-n', 'apps'
+    Objects (@"
+apiVersion: v1
+kind: Secret
+metadata: { name: keel-auth, namespace: keel }
+data: { BASIC_AUTH_USER: $(Secret64 hook2), BASIC_AUTH_PASSWORD: $(Secret64 second) }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: keel, namespace: keel }
+spec: { selector: { app: keel }, ports: [{ port: 9300 }] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: old-keel }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin }
+subjects: [{ kind: ServiceAccount, name: keel, namespace: keel }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: keel, namespace: keel, annotations: { meta.helm.sh/release-name: autoupdate } }
+spec:
+  selector: { matchLabels: { app: keel } }
+  template:
+    metadata: { labels: { app: keel } }
+    spec: { serviceAccountName: keel, containers: [{ name: keel, image: 'keelhq/keel:latest', envFrom: [{ secretRef: { name: keel-auth } }] }] }
+"@)
+    Run 'y y'
+    $plan = $script:Said -join "`n"
+    Assert 'a Keel under our names is replaced' ($plan.Contains('REPLACES the Keel that runs here: keel/keel (keelhq/keel:latest)') -and (Test-Ours (Get-Object deployment keel keel)))
+    Assert '  Helm is mentioned' $plan.Contains('Helm release autoupdate')
+    Same '  our Service finds our Keel' ((Get-Object service keel keel).spec.selector | ConvertTo-Json -Compress) '{"app.kubernetes.io/name":"keel","app.kubernetes.io/part-of":"headlamp-plugins"}'
+    Same '  login kept' (Get-Login) 'hook2:second'
+    Assert '  rights to everything are gone' (-not (Get-Object clusterrolebinding old-keel) -and -not (Test-Access keel/keel delete apps deployments default web))
+    Same '  but those for its apps are there' (& $may) 'True True True True True'
+    Run 'y y'
+    Assert 'the next run finds nothing to replace' (-not ($script:Said -join ' ').Contains('REPLACES'))
+    Same '  login kept' (Get-Login) 'hook2:second'
+    Same '  apps untouched' "$(& $apps)" "$appsBefore"
+
+    # --- our namespaces taken, by a tunnel and a Headlamp under our names ---
+    function Remove-Namespace($Name) { # no controllers here, so its objects and finalizer have to go by hand
+        $null = Invoke-Kube 'delete', 'deployments,secrets,configmaps,services,serviceaccounts,roles,rolebindings,networkpolicies,tunnelroutes', '--all', '-n', $Name
+        $null = Invoke-Kube 'delete', "namespace/$Name", '--wait=false'
+        $gone = Get-Object namespace $Name; $gone.spec.finalizers = @()
+        $null = Invoke-Kube 'replace', '--raw', "/api/v1/namespaces/$Name/finalize", '-f', '-' -InputText ($gone | ConvertTo-Json -Depth 10 -Compress)
+    }
+    foreach ($ns in $TunnelNs, 'headlamp') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
+    $taken = @"
+apiVersion: v1
+kind: Secret
+metadata: { name: cloudflared-token, namespace: $TunnelNs }
+data: { token: $(Secret64 theirs) }
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: cloudflare-api, namespace: $TunnelNs }
+data: { other: $(Secret64 kept) }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: headlamp, namespace: headlamp }
+spec: { selector: { app.kubernetes.io/name: headlamp }, ports: [{ port: 80 }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: headlamp, namespace: headlamp }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: headlamp } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: headlamp } }
+    spec: { containers: [{ name: headlamp, image: 'ghcr.io/headlamp-k8s/headlamp:v0.30.0' }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: cloudflared, namespace: $TunnelNs }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: cloudflared } }
+    spec: { containers: [{ name: cloudflared, image: 'cloudflare/cloudflared:2026.1.0', env: [{ name: TUNNEL_TOKEN, valueFrom: { secretKeyRef: { name: cloudflared-token, key: token } } }] }] }
+"@
+    Objects $taken
+    function New-Process { # what a run picks is gone when it ends
+        $script:Connector = 'cloudflared'; $script:TokenSecret = 'cloudflared-token'; $script:Headlamp = 'headlamp'; $script:TheirTunnel = $null; $script:Adopted = $false; $script:Workloads = $usual
+    }
+    $theirs = { foreach ($o in "deployment cloudflared $TunnelNs", "secret cloudflared-token $TunnelNs", 'deployment headlamp headlamp', 'service headlamp headlamp') { $k, $n, $ns = $o -split ' '; $m = (Get-Object $k $n $ns).metadata; if ($k -eq 'deployment') { "$($m.uid)/$($m.generation)" } else { $m.resourceVersion } } } # a Deployment's version also moves with its status
+    $theirsBefore = & $theirs
+    $usual = $Workloads; $Hostname = 'headlamp.example.com'
+    foreach ($turn in 'first run', 'second run') {
+        New-Process; Run 'y y'
+        if ($turn -eq 'first run') { Assert 'a tunnel token that cannot be read: not adopted, and it says so' (($script:Said -join ' ') -like '*not adopted: its tunnel token cannot be read*') }
+        Assert "${turn}: installed next to their tunnel" ($script:Said[-1] -like '*Done: https://*' -and ($script:Said -join ' ') -like "*Tunnel already here: $TunnelNs/cloudflared*")
+        Same '  theirs untouched' "$(& $theirs)" "$theirsBefore"
+        if ($turn -eq 'first run') { $generation = (Get-Object deployment headlamp-cloudflared $TunnelNs).metadata.generation }
+    }
+    $d = Get-Object deployment headlamp-cloudflared $TunnelNs
+    Same '  the second run changed nothing' $d.metadata.generation $generation
+    Same '  our token has its own Secret' $d.spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name headlamp-cloudflared-token
+    Same '  which the manager writes' (@((Get-Object deployment cloudflare-tunnel-manager $TunnelNs).spec.template.spec.containers[0].env | Where-Object { $_.name -eq 'TOKEN_SECRET_NAME' })[0].value) headlamp-cloudflared-token
+    Assert '  and may write' (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs headlamp-cloudflared-token)
+    Assert '  but not theirs' (-not (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs cloudflared-token))
+    Same '  the Secret we share keeps their key' (ConvertFrom-Base64 (Get-Object secret cloudflare-api $TunnelNs).data.other) kept
+    Same '  our hostname leads to our Headlamp' (Get-Object tunnelroute headlamp-example-com $TunnelNs).spec.service 'http://rtg-headlamp.headlamp.svc.cluster.local:4466'
+    Same '  through a Service that finds only ours' ((Get-Object service rtg-headlamp headlamp).spec.selector | ConvertTo-Json -Compress) '{"app.kubernetes.io/name":"headlamp","app.kubernetes.io/part-of":"headlamp-plugins"}'
+    $sa = (Get-Object deployment rtg-headlamp headlamp).spec.template.spec.serviceAccountName
+    Same '  with its own ServiceAccount' "$sa $((Get-Object serviceaccount $sa headlamp).metadata.name)" 'rtg-headlamp rtg-headlamp'
+
+    # --- their tunnel adopted ---
+    $script:TheirId = '11111111-2222-3333-4444-555555555555'; $script:Source = 'cloudflare'
+    function Token($Account) { Secret64 "{`"a`":`"$Account`",`"t`":`"$script:TheirId`",`"s`":`"tunnel-secret`"}" }
+    function Reset-Theirs($Account) {
+        New-Process
+        foreach ($ns in $TunnelNs, 'headlamp') { Remove-Namespace $ns; $null = Invoke-Kube 'create', 'namespace', $ns }
+        Objects $taken.Replace((Secret64 theirs), (Secret64 (Token $Account)))
+        $null = Invoke-Kube 'scale', 'deployment/cloudflared', '-n', $TunnelNs, '--replicas=3'
+        $script:TheirsBefore = & $theirs
+    }
+    function Get-Settings { $s = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data; "$($s.CLOUDFLARE_ACCOUNT_ID) $($s.TUNNEL_ID) $($s.TUNNEL_NAME) $($s.TUNNEL_ADOPT)" }
+
+    Reset-Theirs acct
+    foreach ($turn in 'first run', 'second run') {
+        New-Process; Run 'y y'; $plan = $script:Said -join "`n"
+        Assert "${turn}: their tunnel is adopted" ($plan.Contains("$TunnelNs/cloudflared. It is adopted") -and $plan.Contains('Tunnel:  old-tunnel') -and $plan.Contains('-Tunnel test is not used') -and $script:Said[-1] -like '*Done: https://*')
+        Assert '  no second cloudflared' (-not (Get-Object deployment headlamp-cloudflared $TunnelNs))
+        Same '  theirs untouched' "$(& $theirs)" "$script:TheirsBefore"
+        Same '  the manager has that tunnel, and keeps its routes' (Get-Settings) "acct $script:TheirId  keep"
+        foreach ($s in 'tunnel-secret', (Token acct)) { Assert '  its token is not printed' (-not $plan.Contains($s)) }
+    }
+    Same '  the manager writes another Secret' (@((Get-Object deployment cloudflare-tunnel-manager $TunnelNs).spec.template.spec.containers[0].env | Where-Object { $_.name -eq 'TOKEN_SECRET_NAME' })[0].value) headlamp-cloudflared-token
+    Assert '  and may' (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs headlamp-cloudflared-token)
+    Assert '  but not theirs' (-not (Test-Access "$TunnelNs/cloudflare-tunnel-manager" update '' secrets $TunnelNs cloudflared-token))
+    $may = (Get-Object role cloudflare-tunnel-operator $TunnelNs).rules | Where-Object { $_.resources -contains 'deployments/scale' }
+    Same '  the page may start and stop theirs' $may.resourceNames cloudflared
+
+    Reset-Theirs acct; $Hostname = 'none'; Run 'y y'; $Hostname = 'headlamp.example.com'
+    Same 'without a hostname: adopted too' "$(Get-Settings) $(& $theirs)" "acct $script:TheirId  keep $script:TheirsBefore"
+    Assert '  no second cloudflared' (-not (Get-Object deployment headlamp-cloudflared $TunnelNs))
+
+    $script:Source = 'local'
+    foreach ($case in @('acct', 'its routes are in a file'), @('other', 'its tunnel is in another Cloudflare account')) {
+        Reset-Theirs $case[0]; Run 'y y'
+        Assert "not adopted: $($case[1])" ($script:Said -join ' ').Contains("It is not adopted: $($case[1])")
+        Assert '  ours runs next to it' ([bool](Get-Object deployment headlamp-cloudflared $TunnelNs))
+        Same '  theirs untouched, with a tunnel of our own' "$(Get-Settings) $(& $theirs)" "acct  test  $script:TheirsBefore"
+    }
+
+    # Every way to hand cloudflared its token.
+    foreach ($c in "args: [tunnel, run, --token, '$(Token a1)']", "args: [tunnel, run, '--token=$(Token a1)']", "command: [sh, -c, 'cloudflared tunnel run --token `$T']`n  env: [{ name: T, value: '$(Token a1)' }]",
+        "args: [tunnel, --token, '`$(T)']`n  env: [{ name: T, value: '$(Token a1)' }]", "env: [{ name: TUNNEL_TOKEN, value: '$(Token a1)' }]") {
+        $pod = Invoke-Kube 'create', '--dry-run=server', '-o', 'json', '-f', '-' -InputText "apiVersion: apps/v1`nkind: Deployment`nmetadata: { name: t, namespace: default }`nspec:`n selector: { matchLabels: { a: b } }`n template:`n  metadata: { labels: { a: b } }`n  spec:`n   containers:`n   - name: c`n     image: cloudflare/cloudflared:latest`n     $($c.Replace("`n  ", "`n     "))`n" | ConvertFrom-Json
+        $found = Get-TunnelOf $pod
+        Same "tunnel of: $(($c -split '[''`n]')[0])" "$($found.Account) $($found.Id)" "a1 $script:TheirId"
+    }
+    Same 'setup made no network policies' @((Get-Object networkpolicies -Namespace '*').items).Count 0
+    Same '  and no Pod Security level' (@((Get-Object namespaces).items | Where-Object { $_.metadata.labels.'pod-security.kubernetes.io/enforce' }).Count) 0
+
     Microsoft.PowerShell.Utility\Write-Host "PASS on PowerShell $($PSVersionTable.PSVersion)"
 } catch {
     Microsoft.PowerShell.Utility\Write-Host "$_`n$($_.ScriptStackTrace)"
     foreach ($n in 'etcd', 'kube-apiserver') { if (Test-Path "$dir/$n.log") { Get-Content "$dir/$n.log" -Tail 5 } }
     exit 1
 } finally {
+    Set-Location $PSScriptRoot
     $processes | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $_.WaitForExit() }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 }

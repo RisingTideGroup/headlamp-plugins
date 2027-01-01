@@ -9,14 +9,15 @@ One bundle, built only from public images:
 | `cloudflared`: the tunnel connector; it carries the traffic | `cloudflare-tunnel` | `cloudflare/cloudflared:latest` (pulled on every pod start) |
 | Keel: rolls a Deployment that opted in when its image tag is pushed again | `keel` | `ghcr.io/risingtidegroup/keel-image` by version ([its repo](https://github.com/RisingTideGroup/keel-image)) |
 
-Plus the `TunnelRoute` CRD, the namespaces (restricted Pod Security, default-deny), the network
-policies and the Cilium API-server egress.
+Plus the `TunnelRoute` CRD and the namespaces. Setup only installs: it adds no network policies, no Pod
+Security level and needs no particular network plugin.
 
 ## Install
 
 [`headlamp-install.ps1`](../installer) does all of this in one run. By hand:
 
-1. Check the cluster runs Cilium: `kubectl get crd ciliumnetworkpolicies.cilium.io`.
+1. Check that the cluster has no Headlamp, `cloudflared` or Keel in the namespaces above
+   (`headlamp-install.ps1` handles those; a plain apply would collide with them).
 2. Apply:
    ```bash
    kubectl apply -f https://raw.githubusercontent.com/RisingTideGroup/headlamp-plugins/main/deploy/install.yaml
@@ -40,11 +41,9 @@ policies and the Cilium API-server egress.
    Ready, Invalid, or Conflict (the hostname's DNS already points elsewhere; it is left alone).
    Route Headlamp itself first (`headlamp / headlamp`, port `4466`). To put a
    login in front of it, add a Cloudflare Access application for that hostname.
-   Only namespaces labelled `tunnel.risingtidegroup.github.io/exposable=true` can be published
-   (the bundle labels `headlamp`). To publish another one, an admin runs once:
-   `kubectl label namespace <ns> tunnel.risingtidegroup.github.io/exposable=true`. That also lets
-   `cloudflared` reach it; if the namespace has its own default-deny NetworkPolicy, add an
-   ingress allow from `cloudflared` there too. A rule into an unlabelled namespace shows Invalid.
+   A rule can publish a Service in any namespace (except the Kubernetes API server's), so give rule
+   access only to people who may publish anything in the cluster. If a namespace has network policies
+   of its own, they must let `cloudflared` in.
 5. **Start Tunnel** / **Stop Tunnel** scales `cloudflared` (2 / 0).
 
 Until the manager has written Secret `cloudflared-token`, the `cloudflared` pods wait in
@@ -91,7 +90,7 @@ Every action is a Kubernetes API call with the signed-in person's own credential
 `cluster-admin` has all of it; for anyone else bind both `cloudflare-tunnel-operator` roles:
 the Role in `cloudflare-tunnel` (TunnelRoutes; the manager's service proxy; the settings
 ConfigMap and token Secret by name, patch only; `cloudflared`'s scale) and the ClusterRole
-(listing Services and namespaces, for the Service picker). Neither can create Secrets or
+(listing Services, for the Service picker). Neither can create Secrets or
 ConfigMaps anywhere.
 
 ```bash
@@ -108,6 +107,19 @@ cloudflare-tunnel-operator` lists them).
 The Headlamp tag moves with every build of this repo and the pod pulls `Always`:
 `kubectl -n headlamp rollout restart deploy/headlamp` picks up a new build. The manager's
 `main` tag works the same way (`kubectl -n cloudflare-tunnel rollout restart deploy/cloudflare-tunnel-manager`).
+
+Bundles until 2026-12-31 also put network policies and a Pod Security level on the three namespaces. Applying
+this one drops the Pod Security level; the policies stay, and keep working, until somebody switches them off on
+Headlamp's **Cloudflare Tunnel** page or deletes them. By hand, delete
+`default-deny` first: without the others it would cut off Headlamp.
+
+```bash
+for ns in headlamp cloudflare-tunnel keel; do kubectl -n $ns delete networkpolicy default-deny; done
+kubectl -n headlamp delete networkpolicy/allow-dns networkpolicy/ingress-from-cloudflared ciliumnetworkpolicy/headlamp-to-apiserver
+kubectl -n keel delete networkpolicy/allow-dns networkpolicy/keel-egress networkpolicy/ingress-from-cloudflared ciliumnetworkpolicy/keel-to-apiserver
+kubectl -n cloudflare-tunnel delete networkpolicy/allow-dns networkpolicy/cloudflared-egress networkpolicy/cloudflare-tunnel-manager-egress \
+  ciliumnetworkpolicy/cloudflare-tunnel-manager-to-apiserver ciliumnetworkpolicy/cloudflare-tunnel-manager-from-apiserver
+```
 
 ## Editing
 

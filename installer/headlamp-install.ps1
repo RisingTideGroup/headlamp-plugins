@@ -30,6 +30,11 @@ $HeadlampService = 'http://headlamp.headlamp.svc.cluster.local:4466'
 $TunnelNs = 'cloudflare-tunnel'
 $Workloads = 'headlamp/headlamp', 'cloudflare-tunnel/cloudflare-tunnel-manager', 'cloudflare-tunnel/cloudflared', 'keel/keel'
 $WaitSeconds = 300
+$Connector = 'cloudflared'               # names of our Deployments; others where these are taken (Select-Names)
+$TokenSecret = 'cloudflared-token'
+$Headlamp = 'headlamp'
+$TheirTunnel = $null                          # the tunnel of a cloudflared that has our Deployment's name (Get-Adoption)
+$Adopted = $false                        # it is the cluster's tunnel, so ours is not installed
 
 # --- questions ------------------------------------------------------------------------------
 
@@ -112,7 +117,7 @@ function Invoke-Kube([string[]]$Arguments, [string]$InputText, [switch]$AllowMis
 
 function Get-Object($Kind, $Name, $Namespace, $Selector) {
     $a = @('get', $Kind); if ($Name) { $a += $Name }
-    if ($Namespace) { $a += '-n', $Namespace }
+    if ($Namespace -eq '*') { $a += '--all-namespaces' } elseif ($Namespace) { $a += '-n', $Namespace }
     if ($Selector) { $a += '-l', $Selector }
     $json = Invoke-Kube ($a + '-o', 'json') -AllowMissing
     if ($json) { $json | ConvertFrom-Json }
@@ -145,7 +150,7 @@ function Get-RolloutProblem($Workload) {
     $s = $d.status; $want = [int]$d.spec.replicas
     if ($s.observedGeneration -ge $d.metadata.generation -and [int]$s.updatedReplicas -ge $want -and
         [int]$s.availableReplicas -ge $want -and [int]$s.replicas -eq [int]$s.updatedReplicas) { return }
-    foreach ($p in (Get-Object pods -Namespace $ns -Selector "app.kubernetes.io/name=$name").items) {
+    foreach ($p in (Get-Object pods -Namespace $ns -Selector (@($d.spec.selector.matchLabels.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ',')).items) {
         foreach ($c in $p.status.containerStatuses) {
             $w = $c.state.waiting
             if ($w.reason -and $w.reason -ne 'ContainerCreating') { return "$($w.reason) $($w.message)".Trim() }
@@ -337,7 +342,7 @@ function Wait-Url($P) {
         -not $s.Why
     }
     if (-not $ok) {
-        $why = Get-RolloutProblem 'cloudflare-tunnel/cloudflared'; if (-not $why) { $why = 'running' }
+        $why = Get-RolloutProblem "$TunnelNs/$Connector"; if (-not $why) { $why = 'running' }
         throw "https://$($P.Name) is published but does not answer yet. Last answer: $($s.Why). cloudflared: $why. Run this again to check again."
     }
     $true
@@ -361,9 +366,11 @@ function Get-Publication($DefaultTunnel) {
     }
 
     # The tunnel the cluster already uses, else a new name nobody has: two clusters must not share one.
+    Get-Adoption $token $account
     $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
     if ($set.CLOUDFLARE_ACCOUNT_ID -and $set.CLOUDFLARE_ACCOUNT_ID -ne $account) { throw "The cluster's tunnel is in another Cloudflare account than $($zone.name)" }
     $tunnelName = "$($set.TUNNEL_NAME)$($set.TUNNEL_ID)"
+    if ($Adopted) { $tunnelName = $TheirTunnel.Name }
     $newTunnel = -not $tunnelName
     if ($newTunnel) {
         $tunnelName = Read-Value 'Name for the new tunnel' $Tunnel $DefaultTunnel {
@@ -388,7 +395,7 @@ function Get-Publication($DefaultTunnel) {
 function Publish-Headlamp($P) {
     $url = "https://$($P.Name)"
     Set-Data secret $TunnelNs cloudflare-api @{ CLOUDFLARE_API_TOKEN = $P.Token }
-    if ($P.NewTunnel) { Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $P.Account; TUNNEL_NAME = $P.Tunnel } }
+    if ($P.NewTunnel -and -not $Adopted) { Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $P.Account; TUNNEL_NAME = $P.Tunnel } }
     $null = Invoke-Kube 'apply', '-f', '-' -InputText (@{
             apiVersion = 'tunnel.risingtidegroup.github.io/v1alpha1'; kind = 'TunnelRoute'
             metadata = @{ name = $P.Route; namespace = $TunnelNs }
@@ -429,8 +436,10 @@ function Get-Bundle {
         $yaml = "$(Invoke-RestMethod $file -TimeoutSec 60 -UseBasicParsing)"
     }
     Write-Host "  from $file"
-    $parts = foreach ($part in $yaml -split '(?m)^---\r?\n') {
-        if ($part -match '(?m)^kind: Deployment\r?$') {
+    $parts = foreach ($part in $yaml.Replace("`r`n", "`n") -split '(?m)^---\n') {
+        if ($Adopted -and $part -cmatch '(?m)^kind: Deployment$' -and $part -cmatch '(?m)^  name: cloudflared$') { continue }
+        $part = Rename-Ours $part
+        if ($part -match '(?m)^kind: Deployment$') {
             $name = [regex]::Match($part, '(?m)^  name: (\S+)').Groups[1].Value
             $live = Get-Object deployment $name ([regex]::Match($part, '(?m)^  namespace: (\S+)').Groups[1].Value)
             if ($live) { $part = $part -replace '(?m)^  replicas: \d+', "  replicas: $($live.spec.replicas)" }
@@ -438,6 +447,253 @@ function Get-Bundle {
         $part
     }
     $parts -join "---`n"
+}
+
+# One object of the bundle, under the other names where the usual ones are taken.
+function Rename-Ours($Part) {
+    $labels = "`$1matchLabels:`n`$1  app.kubernetes.io/part-of: headlamp-plugins`n"
+    if ($Part -match "(?m)^  namespace: $TunnelNs$") {
+        $Part = $Part -creplace '(?m)\bcloudflared-token$', $TokenSecret -creplace '(?m)^  - cloudflared$', "  - $Connector"
+        if ($Connector -ne 'cloudflared' -and $Part -cmatch '(?m)^  name: cloudflared$') { $Part = $Part -creplace '(?m)^  name: cloudflared$', "  name: $Connector" -creplace '(?m)^( +)matchLabels:\n', $labels }
+    }
+    if ($Headlamp -ne 'headlamp' -and $Part -match '(?m)^  namespace: headlamp$') {
+        $Part = $Part -creplace '(?m)^(  name|      serviceAccountName): headlamp$', "`$1: $Headlamp" -creplace '(?m)^( +)matchLabels:\n', $labels
+    }
+    $Part
+}
+
+# Picks names nobody else uses, so that ours can go in next to what is there. Names once picked stay.
+function Select-Names($All) {
+    $live = @($All | Where-Object { $_.kind -eq 'Deployment' })
+    $ids = @($live | ForEach-Object { Get-Id $_ }); $ours = @($live | Where-Object { Test-Ours $_ } | ForEach-Object { Get-Id $_ })
+    $token = Get-Object secret cloudflared-token $TunnelNs
+    $taken = ($token -and -not $token.metadata.annotations.'tunnel.risingtidegroup.github.io/tunnel-id') -or $ids -contains "$TunnelNs/cloudflared"
+    if ($ids -contains "$TunnelNs/headlamp-cloudflared" -or ($taken -and $ours -notcontains "$TunnelNs/cloudflared")) { $script:Connector = 'headlamp-cloudflared'; $script:TokenSecret = 'headlamp-cloudflared-token' }
+    if ($Connector -ne 'cloudflared' -and $ids -notcontains "$TunnelNs/$Connector") {
+        foreach ($d in $live | Where-Object { (Get-Id $_) -eq "$TunnelNs/cloudflared" }) { $script:TheirTunnel = Get-TunnelOf $d }
+    }
+    $taken = $ids -contains 'headlamp/headlamp' -or (Get-Object service headlamp headlamp)
+    if ($ids -contains 'headlamp/rtg-headlamp' -or ($taken -and $ours -notcontains 'headlamp/headlamp')) { $script:Headlamp = 'rtg-headlamp' }
+    $script:HeadlampService = "http://$Headlamp.headlamp.svc.cluster.local:4466"
+    Set-Workloads
+}
+
+function Set-Workloads { $script:Workloads = "headlamp/$Headlamp", "$TunnelNs/cloudflare-tunnel-manager", "$TunnelNs/$Connector", 'keel/keel' }
+
+# The tunnel that a cloudflared runs, read from its tunnel token, or why there is none to read.
+# The token itself is a secret and goes nowhere.
+function Get-TunnelOf($Deployment) {
+    $none = @{ Why = 'it does not run with a tunnel token, so its routes are in a file of its own' }
+    $c = @(Get-ContainerOf $Deployment cloudflared)[0]; if (-not $c) { return @{ Why = 'it does not run cloudflared' } }
+    $set = Get-Environment $c $Deployment.metadata.namespace
+    $token = $set.TUNNEL_TOKEN
+    $words = @(@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
+    if ($words -match '--token[= ]\s*["'']?([^\s"'']+)') {
+        $token = $Matches[1]
+        if ($token -match '^\$[({]?(\w+)[)}]?$') { $token = $set[$Matches[1]] }
+    }
+    if (-not $token) { return $none }
+    try { $t = ConvertFrom-Base64 "$token".Trim() | ConvertFrom-Json } catch { $t = $null }
+    if ("$($t.a)" -notmatch '^\w+$' -or "$($t.t)" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Why = 'its tunnel token cannot be read' } }
+    @{ Account = $t.a; Id = "$($t.t)".ToLower(); Name = $t.t }
+}
+
+# Whether the cluster's tunnel becomes the one that a cloudflared under our name runs already. That
+# Deployment and its token stay as they are, and ours is not installed. Without an API token (no
+# hostname to publish) Cloudflare is not asked; the manager checks once it has one.
+function Get-Adoption($Token, $Account) {
+    if (-not $TheirTunnel -or $TheirTunnel.Why) { return }
+    $set = (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data
+    if (($set.TUNNEL_NAME -or $set.TUNNEL_ID) -and $set.TUNNEL_ID -ne $TheirTunnel.Id) { $TheirTunnel.Why = 'the cluster is set to another tunnel'; return }
+    if ($Token) {
+        if ($TheirTunnel.Account -ne $Account) { $TheirTunnel.Why = 'its tunnel is in another Cloudflare account'; return }
+        $t = (Invoke-Api $CloudflareApi $Token GET "/accounts/$Account/cfd_tunnel/$($TheirTunnel.Id)").result
+        if (-not $t -or $t.deleted_at) { $TheirTunnel.Why = 'its tunnel was deleted in Cloudflare'; return }
+        if ($t.config_src -eq 'local') { $TheirTunnel.Why = 'its routes are in a file of its own'; return }
+        $TheirTunnel.Name = $t.name
+    }
+    $script:Adopted = $true; $script:Connector = 'cloudflared'; Set-Workloads
+}
+
+# --- what the cluster already runs --------------------------------------------------------------
+
+function ConvertFrom-Base64($Text) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("$Text")) }
+
+function Get-Id($Object) { "$($Object.metadata.namespace)/$($Object.metadata.name)" }
+
+function Get-PodSpec($Workload) {
+    if ($Workload.kind -eq 'CronJob') { $Workload.spec.jobTemplate.spec.template.spec } else { $Workload.spec.template.spec }
+}
+
+# The containers of a workload that run an image of this name, from any registry.
+function Get-ContainerOf($Workload, $Image) {
+    @((Get-PodSpec $Workload).containers | Where-Object { ($_.image -replace '@.*$' -replace ':[^:/]*$') -match "(^|/)$Image$" })
+}
+
+function Test-Ours($Workload) { $Workloads -contains (Get-Id $Workload) -and $Workload.metadata.labels.'app.kubernetes.io/part-of' -eq 'headlamp-plugins' }
+
+# A container's environment as its pod gets it. Holds secrets: only its names may be printed.
+function Get-Environment($Container, $Namespace) {
+    $all = @{}
+    foreach ($from in $Container.envFrom) {
+        $secret = $from.secretRef; $ref = $secret; if (-not $ref) { $ref = $from.configMapRef }
+        $kind = 'configmap'; if ($secret) { $kind = 'secret' }
+        foreach ($p in @((Get-Object $kind $ref.name $Namespace).data.PSObject.Properties | Where-Object { $_ })) {
+            $v = $p.Value; if ($secret) { $v = ConvertFrom-Base64 $v }
+            $all["$($from.prefix)$($p.Name)"] = $v
+        }
+    }
+    foreach ($e in $Container.env) {
+        $secret = $e.valueFrom.secretKeyRef; $map = $e.valueFrom.configMapKeyRef; $v = "$($e.value)"
+        if ($secret) { $v = ConvertFrom-Base64 (Get-Object secret $secret.name $Namespace).data.$($secret.key) }
+        if ($map) { $v = "$((Get-Object configmap $map.name $Namespace).data.$($map.key))" }
+        $all[$e.name] = $v
+    }
+    $all
+}
+
+function Test-Access($Account, $Verb, $Group, $Resource, $Namespace, $Name) {
+    $ns, $sa = $Account -split '/'
+    $review = @{ apiVersion = 'authorization.k8s.io/v1'; kind = 'SubjectAccessReview'; spec = @{
+            user = "system:serviceaccount:${ns}:$sa"; groups = @('system:serviceaccounts', "system:serviceaccounts:$ns", 'system:authenticated')
+            resourceAttributes = @{ verb = $Verb; group = $Group; resource = $Resource; namespace = $Namespace; name = $Name } } }
+    [bool](Invoke-Kube 'create', '--validate=false', '-f', '-', '-o', 'json' -InputText ($review | ConvertTo-Json -Depth 5 -Compress) | ConvertFrom-Json).status.allowed
+}
+
+# Whether Keel follows a workload: its policy is in the annotations if one is there, else in the labels.
+function Test-Followed($Workload) {
+    foreach ($m in $Workload.metadata.annotations, $Workload.metadata.labels) {
+        $policy = $m.'keel.sh/policy'; if ($null -eq $policy) { $policy = $m.'keel.observer/policy' }
+        if ($null -ne $policy) { return $policy -match '^(force|all|major|minor|patch|(glob|regexp):.+)$' }
+    }
+    $false
+}
+
+# What replacing the Keels found takes. Only reads, and throws if one cannot be replaced.
+function Get-KeelPlan($Old, $All) {
+    $plan = @{ Old = $Old; Apps = @(); Skipped = @(); Notes = @(); Roles = @(); Login = $null }
+    $auth = Get-Object secret keel-auth keel
+    if ($auth -and $auth.type -ne 'Opaque') { throw "Secret keel/keel-auth is of type $($auth.type), which ours cannot use. Delete it if nothing else needs it; nothing was installed" }
+    $login = ''; if ($auth.data.BASIC_AUTH_PASSWORD) { $login = ConvertFrom-Base64 $auth.data.BASIC_AUTH_PASSWORD }
+    $rules = @{} # "<namespace> <role>" -> "<group> <resource> <verb>" -> names
+    foreach ($k in $Old) {
+        $id = Get-Id $k; $ns = $k.metadata.namespace
+        if ($k.kind -ne 'Deployment' -or @($k.spec.template.spec.containers).Count -ne 1) {
+            throw "$($k.kind) $id runs Keel, but not as a Deployment of its own, so this script cannot replace it. Remove that Keel first; nothing was installed"
+        }
+        $account = "$ns/$($k.spec.template.spec.serviceAccountName)"; if ($account.EndsWith('/')) { $account += 'default' }
+        $set = Get-Environment $k.spec.template.spec.containers[0] $ns
+
+        # Its apps. Ours gets, by name, the access that it had, and no more.
+        $only = $set.RESTRICTED_NAMESPACE; if ($only -eq 'keel') { $only = '' } # what Keel itself makes of it
+        foreach ($app in $All) {
+            $at = $app.metadata.namespace; $name = $app.metadata.name; $appId = Get-Id $app
+            if (($only -and $at -ne $only) -or -not (Test-Followed $app) -or @($Old | Where-Object { (Get-Id $_) -eq $appId })) { continue }
+            $group = 'apps'; if ($app.kind -eq 'CronJob') { $group = 'batch' }
+            $resource = "$($app.kind)s".ToLower()
+            if (-not (Test-Access $account update $group $resource $at $name)) { $plan.Skipped += $appId; continue }
+            $plan.Apps += $appId
+            # Headlamp's Keel page keeps Role keel-auto-update, and keeps only Deployments in it.
+            $role = 'keel-auto-update'
+            $there = Get-Object role $role $at
+            if ($app.kind -ne 'Deployment' -or ($there -and $there.metadata.labels.'app.kubernetes.io/managed-by' -ne 'headlamp-keel')) { $role = 'keel-auto-update-other' }
+            $want = @("$group $resource update $name")
+            $secrets = @((Get-PodSpec $app).imagePullSecrets | ForEach-Object { $_.name })
+            foreach ($m in $app.metadata.annotations, $app.metadata.labels) { $secrets += $m.'keel.sh/imagePullSecret' }
+            foreach ($s in @($secrets | Where-Object { $_ } | Select-Object -Unique)) { if (Test-Access $account get '' secrets $at $s) { $want += " secrets get $s" } }
+            if (-not $rules["$at $role"]) { $rules["$at $role"] = @{} }
+            foreach ($w in $want) { $i = $w.LastIndexOf(' '); $rules["$at $role"][$w.Substring(0, $i)] += @($w.Substring($i + 1)) }
+        }
+
+        if ($set.BASIC_AUTH_USER -and $set.BASIC_AUTH_PASSWORD -and -not $login) {
+            $plan.Login = @{ BASIC_AUTH_USER = $set.BASIC_AUTH_USER; BASIC_AUTH_PASSWORD = $set.BASIC_AUTH_PASSWORD }; $login = $set.BASIC_AUTH_PASSWORD
+        }
+        if ($login -and $set.BASIC_AUTH_PASSWORD -ceq $login) { $plan.Notes += "The webhook user and password of $id are kept." }
+        else { $plan.Notes += "Webhooks sent to $id need the user and password in Secret keel/keel-auth from now on." }
+        $labels = $k.spec.template.metadata.labels
+        foreach ($svc in (Get-Object services -Namespace $ns).items) {
+            $pairs = @($svc.spec.selector.PSObject.Properties | Where-Object { $_ })
+            if (-not $pairs -or @($pairs | Where-Object { $labels.$($_.Name) -ne $_.Value })) { continue }
+            $ports = @($svc.spec.ports | ForEach-Object { $_.port })
+            if ((Get-Id $svc) -ne 'keel/keel' -or "$ports" -ne '9300' -or $svc.spec.type -ne 'ClusterIP') {
+                $plan.Notes += "Anything that calls Service $(Get-Id $svc) (port $($ports -join ', '), $($svc.spec.type)) must call http://keel.keel.svc.cluster.local:9300 instead."
+            }
+        }
+        $same = 'BASIC_AUTH_USER', 'BASIC_AUTH_PASSWORD', 'AUTHENTICATED_WEBHOOKS', 'NAMESPACE', 'NOTIFICATION_LEVEL', 'AUTH_MODE', 'TOKEN_SECRET', 'DEBUG', 'XDG_DATA_HOME'
+        $lost = @($set.Keys | Where-Object { $same -notcontains $_ -and $_ -ne 'POLL' -and "$($set[$_])" -notmatch '^(|0|false)$' } | Sort-Object)
+        if ("$($set.POLL)" -match '^(0|f|false)$') { $lost += 'POLL (it did not poll; ours does, for apps with keel.sh/trigger: poll)' }
+        if ($lost) { $plan.Notes += "Settings of $id that ours does not take over: $($lost -join ', ')." }
+        $release = $k.metadata.annotations.'meta.helm.sh/release-name'
+        if ($release) { $plan.Notes += "$id came from Helm release $release. Do not upgrade or uninstall that release later: it would bring the old Keel back, or delete ours." }
+    }
+    foreach ($key in @($rules.Keys | Sort-Object)) {
+        $ns, $name = $key -split ' '
+        $owner = 'headlamp-keel'; if ($name -ne 'keel-auto-update') { $owner = 'headlamp-install' }
+        $there = Get-Object role $name $ns
+        if ($there -and $there.metadata.labels.'app.kubernetes.io/managed-by' -ne $owner) { throw "Role $ns/$name exists and is not ours; nothing was installed" }
+        foreach ($r in $there.rules) { $rules[$key]["$($r.apiGroups[0]) $($r.resources[0]) $($r.verbs[0])"] += @($r.resourceNames) }
+        $meta = @{ name = $name; namespace = $ns; labels = @{ 'app.kubernetes.io/managed-by' = $owner } }
+        $plan.Roles += @{ apiVersion = 'rbac.authorization.k8s.io/v1'; kind = 'Role'; metadata = $meta
+            rules = @(foreach ($rule in @($rules[$key].Keys | Sort-Object)) {
+                    $g, $r, $v = $rule -split ' '
+                    @{ apiGroups = @($g); resources = @($r); verbs = @($v); resourceNames = @($rules[$key][$rule] | Sort-Object -Unique) }
+                }) }
+        $plan.Roles += @{ apiVersion = 'rbac.authorization.k8s.io/v1'; kind = 'RoleBinding'; metadata = $meta
+            roleRef = @{ apiGroup = 'rbac.authorization.k8s.io'; kind = 'Role'; name = $name }
+            subjects = @(@{ kind = 'ServiceAccount'; name = 'keel'; namespace = 'keel' }) }
+    }
+    $plan
+}
+
+function Send-Objects($Objects) {
+    if ($Objects) { $null = Invoke-Kube 'apply', '-f', '-' -InputText (@{ apiVersion = 'v1'; kind = 'List'; items = @($Objects) } | ConvertTo-Json -Depth 30 -Compress) }
+}
+
+# Everything up to the point where ours can be installed: the old Keels are saved to a file and
+# stopped (two at once would restart an app twice), and one under our name is deleted.
+# Each step can be repeated, so a run that stops half way is finished by the next one.
+function Stop-OldKeel($Plan) {
+    $here = @($Plan.Old | Where-Object { (Get-Id $_) -eq 'keel/keel' })
+    $service = $null; if ($here) { $service = Get-Object service keel keel }
+    # Cluster-wide rights of the ServiceAccount whose name ours shares; ours must not inherit them.
+    $bindings = @((Get-Object clusterrolebindings).items | Where-Object {
+            @($_.subjects | Where-Object { $_.kind -eq 'ServiceAccount' -and $_.namespace -eq 'keel' -and $_.name -eq 'keel' }) -and
+            -not ($_.metadata.name -eq 'keel-read-workloads' -and $_.roleRef.name -eq 'keel-read-workloads') })
+    $shared = @($bindings | Where-Object { @($_.subjects).Count -gt 1 })
+    $bindings = @($bindings | Where-Object { @($_.subjects).Count -eq 1 })
+
+    $file = Join-Path (Get-Location).ProviderPath "old-keel-$($script:Context -replace '[^A-Za-z0-9.-]', '_')-$(Get-Date -Format yyyyMMdd-HHmmss).json"
+    $saved = foreach ($o in @($Plan.Old) + $service + $bindings | Where-Object { $_ }) {
+        $o = $o | ConvertTo-Json -Depth 100 | ConvertFrom-Json
+        $o.PSObject.Properties.Remove('status')
+        foreach ($p in 'resourceVersion', 'uid', 'generation', 'creationTimestamp', 'managedFields') { $o.metadata.PSObject.Properties.Remove($p) }
+        $o
+    }
+    [IO.File]::WriteAllText($file, (@{ apiVersion = 'v1'; kind = 'List'; items = @($saved) } | ConvertTo-Json -Depth 100))
+    $script:SavedKeel = $file
+    Write-Host "Saved the old Keel to $file (it can contain passwords)."
+
+    foreach ($k in $Plan.Old) {
+        $ns = $k.metadata.namespace; $name = $k.metadata.name
+        $null = Invoke-Kube 'scale', "deployment/$name", '-n', $ns, '--replicas=0'
+        if (-not (Wait-Until $WaitSeconds { -not (Get-Object deployment $name $ns).status.replicas })) { throw "$ns/$name does not stop" }
+        Write-Host "Stopped $ns/$name."
+    }
+    Send-Objects $Plan.Roles
+    if (-not (Get-Object namespace keel)) { $null = Invoke-Kube 'create', 'namespace', 'keel' }
+    if (-not (Get-Object secret keel-auth keel)) { $null = Invoke-Kube 'create', 'secret', 'generic', 'keel-auth', '-n', 'keel' }
+    if ($Plan.Login) { Set-Data secret keel keel-auth $Plan.Login }
+    foreach ($b in $bindings) { $null = Invoke-Kube 'delete', "clusterrolebinding/$($b.metadata.name)" }
+    foreach ($b in $shared) { Write-Host "ClusterRoleBinding $($b.metadata.name) also names others, so it stays, and our Keel has its rights too." }
+    if ($service) { $null = Invoke-Kube 'delete', 'service/keel', '-n', 'keel' }
+    Remove-OldKeel $here
+}
+
+function Remove-OldKeel($Old) {
+    foreach ($k in $Old) {
+        $null = Invoke-Kube 'delete', "deployment/$($k.metadata.name)", '-n', $k.metadata.namespace, '--ignore-not-found'
+        Write-Host "Deleted $(Get-Id $k)."
+    }
 }
 
 # --- the run ----------------------------------------------------------------------------------
@@ -467,37 +723,79 @@ function Install-Stack {
     }
     $review = '{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"verb":"*","group":"*","resource":"*"}}}'
     if (-not (Invoke-Kube 'create', '--validate=false', '-f', '-', '-o', 'json' -InputText $review | ConvertFrom-Json).status.allowed) { throw 'This kubeconfig is not a cluster admin' }
-    if (-not (Get-Object crd ciliumnetworkpolicies.cilium.io)) { throw 'The cluster does not run Cilium, which the network policies need' }
     $nodes = @((Get-Object nodes).items)
     $ready = @($nodes | Where-Object { (Get-Condition $_ Ready) -eq 'True' }).Count
     Write-Host "Connected: $ready of $($nodes.Count) nodes ready."
     if (-not $ready) { throw 'No node is ready' }
-    # The bundle's network policies deny everything else in its namespaces, so nobody else's apps may be there.
-    foreach ($ns in $Workloads | ForEach-Object { ($_ -split '/')[0] } | Select-Object -Unique) {
-        $other = @((Get-Object 'deployments,statefulsets,daemonsets,cronjobs' -Namespace $ns).items | Where-Object { $_.metadata.labels.'app.kubernetes.io/part-of' -ne 'headlamp-plugins' })
-        if ($other) { throw "Namespace $ns already runs $(@($other | ForEach-Object { "$($_.kind) $($_.metadata.name)" }) -join ', '), not from this bundle; nothing was installed" }
+    $all = @((Get-Object 'deployments,statefulsets,daemonsets,cronjobs' -Namespace '*').items)
+    Select-Names $all
+    $oldKeel = @($all | Where-Object { (Get-ContainerOf $_ 'keel(-image)?') -and -not (Test-Ours $_) })
+    $oldIds = @($oldKeel | ForEach-Object { "$($_.kind) $(Get-Id $_)" })
+    $tunnels = @($all | Where-Object { (Get-ContainerOf $_ cloudflared) -and -not (Test-Ours $_) })
+    foreach ($o in $all | Where-Object { $_.kind -eq 'Deployment' -and "$TunnelNs/cloudflare-tunnel-manager", 'keel/keel' -contains (Get-Id $_) }) {
+        if (-not (Test-Ours $o) -and $oldIds -notcontains "Deployment $(Get-Id $o)") { throw "Deployment $(Get-Id $o) is not from this bundle, and ours needs that name; nothing was installed" }
     }
+    $keel = $null; if ($oldKeel) { $keel = Get-KeelPlan $oldKeel $all }
 
     $p = Get-Publication $view.clusters[0].name
+    if (-not $p) { Get-Adoption }
     Write-Host "`nThis will install Headlamp, the Cloudflare Tunnel and Keel on $script:Context."
     if ($p) {
         Write-Host "  Account: $($p.AccountName)`n  Tunnel:  $($p.Tunnel)`n  URL:     https://$($p.Name)"
     }
+    foreach ($t in $tunnels) {
+        if ($Adopted -and (Get-Id $t) -eq "$TunnelNs/cloudflared") {
+            Write-Host "  Tunnel already here: $(Get-Id $t). It is adopted: it keeps running as it is, with its routes, and ours is not installed."
+            if ($Tunnel) { Write-Host "  -Tunnel $Tunnel is not used." }
+        } else { Write-Host "  Tunnel already here: $(Get-Id $t). It keeps running next to ours." }
+    }
+    if ($Connector -ne 'cloudflared') {
+        $why = ''; if ($TheirTunnel.Why) { $why = " It is not adopted: $($TheirTunnel.Why)." }
+        Write-Host "  The name cloudflared is taken in namespace $TunnelNs, so our tunnel is Deployment $Connector.$why"
+    }
+    if ($Headlamp -ne 'headlamp') { Write-Host "  The name headlamp is taken in namespace headlamp, so ours is $Headlamp." }
+    if ($keel) {
+        Write-Host "`nIt REPLACES the Keel that runs here: $(@($oldKeel | ForEach-Object { "$(Get-Id $_) ($($_.spec.template.spec.containers[0].image))" }) -join ', ')"
+        $apps = $keel.Apps -join ', '; if (-not $apps) { $apps = 'none found' }
+        Write-Host "  Apps it updates, which ours will update: $apps"
+        if ($keel.Skipped) { Write-Host "  Apps set up for Keel that it has no right to update; neither will ours: $($keel.Skipped -join ', ')" }
+        foreach ($n in $keel.Notes) { Write-Host "  $n" }
+    }
     Confirm-Step 'Go ahead?'
 
     Write-Host "`nInstalling ..."
-    $null = Invoke-Kube 'apply', '-f', '-' -InputText (Get-Bundle)
+    $bundle = Get-Bundle # before the old Keel is stopped, in case GitHub cannot be reached
+    if ($keel) { Stop-OldKeel $keel; $bundle = Get-Bundle }
+    # What the bundle ships empty may be there, applied with its values: without this annotation, applying
+    # the bundle does not take them out.
+    foreach ($o in 'secret keel-auth keel', "secret cloudflare-api $TunnelNs", "configmap cloudflare-tunnel-settings $TunnelNs") {
+        $kind, $name, $ns = $o -split ' '; $there = Get-Object $kind $name $ns
+        if ($there.metadata.annotations.'kubectl.kubernetes.io/last-applied-configuration' -match '"data"') {
+            $null = Invoke-Kube 'annotate', $kind, $name, '-n', $ns, 'kubectl.kubernetes.io/last-applied-configuration-'
+        }
+    }
+    $null = Invoke-Kube 'apply', '-f', '-' -InputText $bundle
     $null = Invoke-Kube 'wait', '--for=condition=Established', '--timeout=60s', 'crd/tunnelroutes.tunnel.risingtidegroup.github.io'
+    if ($Adopted -and -not (Get-Object configmap cloudflare-tunnel-settings $TunnelNs).data.TUNNEL_ID) {
+        # keep: the manager adds its own routes and leaves the others; one that does not know the word refuses the tunnel.
+        Set-Data configmap $TunnelNs cloudflare-tunnel-settings @{ CLOUDFLARE_ACCOUNT_ID = $TheirTunnel.Account; TUNNEL_ID = $TheirTunnel.Id; TUNNEL_ADOPT = 'keep' }
+    }
     if (-not (Get-Object secret keel-auth keel).data.BASIC_AUTH_PASSWORD) {
         $bytes = New-Object byte[] 32
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($bytes); $rng.Dispose()
         Set-Data secret keel keel-auth @{ BASIC_AUTH_USER = 'keel'; BASIC_AUTH_PASSWORD = ([BitConverter]::ToString($bytes) -replace '-').ToLower() }
         Write-Host "Generated Keel's webhook password (Secret keel-auth in namespace keel)."
     }
+    if ($keel) {
+        Wait-Rollouts 'keel/keel'
+        Remove-OldKeel @($oldKeel | Where-Object { (Get-Id $_) -ne 'keel/keel' })
+        $script:SavedKeel = $null
+        Write-Host 'Our Keel has taken over.'
+    }
     if (-not $p) {
         # Without a tunnel token cloudflared waits; that is expected here.
         Wait-Rollouts @($Workloads | Where-Object { $_ -notmatch 'cloudflared$' })
-        Write-Host "`nInstalled. To open Headlamp: kubectl -n headlamp port-forward svc/headlamp 4466"
+        Write-Host "`nInstalled. To open Headlamp: kubectl -n headlamp port-forward svc/$Headlamp 4466"
         return
     }
     Publish-Headlamp $p
@@ -508,5 +806,8 @@ function Install-Stack {
 
 # Dot-sourced (by test.ps1), it only defines the functions.
 if ($MyInvocation.InvocationName -ne '.') {
-    try { Install-Stack } catch { Write-Host "`nheadlamp-install: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+    try { Install-Stack } catch { Write-Host "`nheadlamp-install: $($_.Exception.Message)" -ForegroundColor Red
+        if ($script:SavedKeel) { Write-Host "The old Keel is stopped, and saved in $script:SavedKeel. Run this again to continue, or see README.md to bring it back." }
+        exit 1
+    }
 }
