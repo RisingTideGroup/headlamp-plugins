@@ -100,6 +100,8 @@ test('POST /api/fix names the tunnel of a difference', async () => {
     assert.equal(await post({ pointHere: 'A.example.org' }), 200)
     assert.equal(await post({ tunnel: 'x', useCluster: 'a ' }), 400)
     assert.equal(await post({}), 400)
-    assert.deepEqual(fixes, [{ useCluster: { tunnel: id, key: 'a.example.org ' } }, { pointHere: 'a.example.org' }])
+    assert.equal(await post({ pointHere: 'a.example.org', drop: 'a.example.org ' }), 400)
+    assert.equal((await fetch(`${url}/api/fix?drop=a.example.org+&drop=b.example.org+%5E%2Fapi`, { method: 'POST' })).status, 200)
+    assert.deepEqual(fixes, [{ useCluster: { tunnel: id, key: 'a.example.org ' } }, { pointHere: 'a.example.org' }, { drop: ['a.example.org ', 'b.example.org ^/api'] }])
   } finally { server.close() }
 })

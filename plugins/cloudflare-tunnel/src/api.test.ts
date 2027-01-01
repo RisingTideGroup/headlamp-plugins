@@ -7,6 +7,7 @@ import {
   connectorState,
   createRule,
   deleteRule,
+  dropRules,
   forgetTunnel,
   getStatus,
   hostnameOf,
@@ -17,6 +18,7 @@ import {
   moveHostname,
   parseServiceUrl,
   Request,
+  restoreRules,
   routeName,
   saveSettings,
   saveToken,
@@ -322,5 +324,30 @@ describe('bringing a tunnel in', () => {
     expect(ok.sent.slice(-1)[0].spec).toEqual({ hostname: 'app.example.org', service: 'http://shop.edge.svc.cluster.local:80', tunnel: T1 });
     expect(await run([])).toMatchObject({ failed: expect.stringContaining('changed since'), writes: [] });
     expect((await run(rules, 'routes in a file')).writes).toHaveLength(2);
+  });
+});
+
+describe('hostnames that vanished from the cluster', () => {
+  const svc = serviceUrl('apps', 'portal', 3000);
+  const routes = '/apis/tunnel.risingtidegroup.github.io/v1alpha1/namespaces/cloudflare-tunnel/tunnelroutes';
+
+  it('restores what is not here, as it was; one that fails does not stop the others', async () => {
+    const { request, writes, calls } = echo({ [routes]: { items: [{ metadata: { name: 'b-example-org' }, spec: { hostname: 'b.example.org', service: svc } }] } });
+    const rule = (hostname: string, more = {}) => ({ key: `${hostname} ${(more as { path?: string }).path ?? ''}`, rule: { hostname, service: svc, ...more } });
+    const all = [rule('a.other.com'), rule('b.example.org'), rule('b.example.org', { path: '^/api', originRequest: { noTLSVerify: true } })];
+    await expect(restoreRules(request, T1, all, zones)).rejects.toThrow(/^Not restored: a\.other\.com: .*zone[^;]*$/);
+    expect(writes()).toEqual(['POST tunnelroutes', 'POST reconcile']);
+    const sent = calls.filter(c => c.init?.body && !c.path.includes('dryRun')).map(c => JSON.parse(String(c.init!.body)));
+    expect(sent.map(s => [s.metadata.name, s.spec])).toEqual([
+      ['b-example-org-2', { hostname: 'b.example.org', service: svc, path: '^/api', tunnel: T1, originRequest: { noTLSVerify: true } }],
+    ]);
+  });
+
+  it('names every rule to remove, a hundred at a time', async () => {
+    const { request, calls } = fake();
+    await dropRules(request, Array.from({ length: 101 }, (_, i) => `h${i}.example.org ^/a+b`));
+    expect(calls).toHaveLength(2);
+    expect(new URLSearchParams(calls[1].path.split('?')[1]).getAll('drop')).toEqual(['h100.example.org ^/a+b']);
+    expect(calls[1].init!.method).toBe('POST');
   });
 });

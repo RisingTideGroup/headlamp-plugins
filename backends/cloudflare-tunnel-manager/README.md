@@ -26,6 +26,12 @@ Each pass (every 30 s, or right after a change in Headlamp):
    connected to its tunnel), `Invalid` (bad hostname, zone, service or tunnel) or `Conflict` (the
    hostname's DNS points at something that is not managed here).
 
+**When every `TunnelRoute` is gone at once**, nothing is removed from Cloudflare. That happens when their
+definition is deleted and installed again, which deletes every route with it. The rules stay, with
+their DNS records, and are reported as missing, until each is restored (from what was last written,
+kept on Secret `cloudflared-token`) or removed (`POST /api/fix?drop=<key>`). Other routes work as usual
+meanwhile. If the routes cannot be read at all, the pass stops and changes nothing.
+
 **Moving a hostname** is changing `spec.tunnel` on its routes. The new tunnel gets the rules first.
 On a later pass, once a `cloudflared` is connected to it, the DNS record moves. The old tunnel keeps
 the rules for another minute. If nothing serves the new tunnel, the hostname stays where it is.

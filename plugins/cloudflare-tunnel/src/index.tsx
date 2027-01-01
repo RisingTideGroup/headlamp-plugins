@@ -38,6 +38,7 @@ import {
   DEFAULT_REPLICAS,
   deleteRule,
   Difference,
+  dropRules,
   fix,
   forgetTunnel,
   getStatus,
@@ -46,6 +47,7 @@ import {
   importRule,
   importTunnel,
   IngressRule,
+  isNotFound,
   keyOf,
   listAccounts,
   listConnectors,
@@ -54,12 +56,14 @@ import {
   listTunnels,
   listZones,
   ManagerStatus,
+  Missing,
   moveHostname,
   Named,
   NAMESPACE,
   OLD_MANAGER,
   parseServiceUrl,
   reconcileNow,
+  restoreRules,
   RuleInput,
   saveSettings,
   saveToken,
@@ -147,11 +151,11 @@ function TunnelsCard({ d, onCompare }: { d: Data; onCompare: (tunnelId: string) 
           <Button size="small" disabled={!t.id} onClick={() => onCompare(t.id)}>
             Compare
           </Button>
-          <Tooltip title={hostnames.size ? 'Move or remove its hostnames first.' : 'It stays in Cloudflare as it is.'}>
+          <Tooltip title={hostnames.size || t.missing?.length ? 'Move or remove its hostnames first.' : 'It stays in Cloudflare as it is.'}>
             <span>
               <Button
                 size="small"
-                disabled={busy || hostnames.size > 0 || !t.id || serving.some(c => c.ours && c.replicas > 0)}
+                disabled={busy || hostnames.size > 0 || !!t.missing?.length || !t.id || serving.some(c => c.ours && c.replicas > 0)}
                 onClick={() => void act(() => forgetTunnel(request, t.id, connectors), `Stop managing ${t.name || t.id} from here? It stays in Cloudflare with its routes, and whoever serves it goes on.`)}
               >
                 Stop managing
@@ -618,7 +622,8 @@ function HostnamesCard({ d }: { d: Data }) {
   const remove = (r: TunnelRoute) =>
     act(async () => {
       await deleteRule(request, r.name);
-      await reconcileNow(request).catch(() => undefined);
+      // Named, so that removing the last one is not taken for all of them having vanished.
+      await dropRules(request, [keyOf(r)]).catch(() => undefined);
     }, `Remove ${r.hostname}${r.path ? ` ${r.path}` : ''}? Its DNS record is deleted if the manager created it.`);
 
   return (
@@ -745,7 +750,7 @@ function DifferencesCard({ d }: { d: Data }) {
               'Delete it here too',
               async () => {
                 await deleteRule(request, x.route!);
-                await reconcileNow(request);
+                await dropRules(request, [x.key]);
               },
               `Delete the rule for ${name} here too? Its DNS record is deleted if the manager created it.`
             ),
@@ -802,6 +807,65 @@ function DifferencesCard({ d }: { d: Data }) {
           </Stack>
         ))}
         {alert}
+      </Stack>
+    </SectionBox>
+  );
+}
+
+/** Every TunnelRoute vanished at once: what was published stays in Cloudflare until somebody chooses. */
+function MissingCard({ d }: { d: Data }) {
+  const { busy, act, alert } = useAction(d.refresh);
+  const some = d.tunnels.filter(t => t.missing?.length);
+  if (!some.length) return null;
+  const all = some.flatMap(t => t.missing.map(m => ({ t, m })));
+  const zones = d.status.lastPass?.zones ?? [];
+  const restore = (rows: { t: TunnelResult; m: Missing }[]) =>
+    act(async () => {
+      const failed: string[] = [];
+      for (const t of some) {
+        const mine = rows.filter(x => x.t === t).map(x => x.m);
+        if (mine.length) await restoreRules(request, t.id, mine, zones).catch(e => failed.push(message(e)));
+      }
+      if (failed.length) throw new Error(failed.join(' '));
+    });
+  const remove = (rows: { m: Missing }[]) =>
+    act(
+      () => dropRules(request, rows.map(x => x.m.key)),
+      `Remove ${rows.map(x => x.m.key.trim()).join(', ')} from Cloudflare? ${rows.length === 1 ? 'It stops' : 'They stop'} working.`
+    );
+  return (
+    <SectionBox title="Missing hostnames">
+      <Stack spacing={1}>
+        <Alert severity="warning">
+          Every hostname disappeared from this cluster at once. {all.length === 1 ? 'This one is' : `These ${all.length} are`} still in
+          Cloudflare, and nothing there changes until you choose.
+        </Alert>
+        {all.map(({ t, m }) => (
+          <Stack key={`${t.id} ${m.key}`} direction="row" spacing={1} alignItems="center" data-missing={m.key}>
+            {stateLabel('Only in Cloudflare')}
+            <Typography variant="body2" sx={{ flexGrow: 1 }}>
+              {ruleText(m.rule)}
+              {d.tunnels.length > 1 ? `, through ${t.name}` : ''}
+            </Typography>
+            <Button size="small" disabled={busy} onClick={() => void restore([{ t, m }])}>
+              Restore
+            </Button>
+            <Button size="small" color="error" disabled={busy} onClick={() => void remove([{ m }])}>
+              Remove from Cloudflare
+            </Button>
+          </Stack>
+        ))}
+        {alert}
+        {all.length > 1 && (
+          <Stack direction="row" spacing={1}>
+            <Button variant="contained" disabled={busy} onClick={() => void restore(all)}>
+              {busy ? 'Working…' : `Restore all ${all.length}`}
+            </Button>
+            <Button variant="outlined" color="error" disabled={busy} onClick={() => void remove(all)}>
+              Remove all from Cloudflare
+            </Button>
+          </Stack>
+        )}
       </Stack>
     </SectionBox>
   );
@@ -981,7 +1045,14 @@ function TunnelPage() {
     try {
       const status = await getStatus(request);
       const tunnels = status.lastPass?.tunnels ?? [];
-      const [routes, connectors] = await Promise.all([listRoutes(request), listConnectors(request, tunnels).catch(() => null)]);
+      const [routes, connectors] = await Promise.all([
+        // Without their definition there are none; the manager's own error says what is wrong.
+        listRoutes(request).catch(e => {
+          if (isNotFound(e)) return [];
+          throw e;
+        }),
+        listConnectors(request, tunnels).catch(() => null),
+      ]);
       setData({ status, tunnels, routes, connectors });
       setProblem(null);
     } catch (e) {
@@ -1032,6 +1103,7 @@ function TunnelPage() {
             {tab === 'policies' && <PoliciesTab d={d} />}
             {tab === 'tunnels' && (
               <>
+                <MissingCard d={d} />
                 <HostnamesCard d={d} />
                 <TunnelsCard d={d} onCompare={setComparing} />
                 <DifferencesCard d={d} />

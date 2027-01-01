@@ -30,6 +30,7 @@ function world(opts: { tunnels?: Record<string, FakeTunnel>; settings?: { id?: s
   const w = {
     tunnels,
     routes: opts.routes ?? [],
+    listRoutes: async (): Promise<RouteSpec[]> => w.routes,
     settings: (opts.settings ?? [{ id: 't1', run: true }]).map((t) => ({ id: t.id ?? '', name: t.name ?? '', run: !!t.run })),
     dns: (opts.dns ?? []).map(([name, to, comment]) => ({ id: name, zoneId: 'z1', name, type: 'CNAME', content: `${to}.cfargotunnel.com`, comment })) as DnsRecord[],
     statuses: {} as Record<string, RouteStatus>,
@@ -41,7 +42,7 @@ function world(opts: { tunnels?: Record<string, FakeTunnel>; settings?: { id?: s
     dnsOf: (name: string) => w.dns.find((d) => d.name === name)?.content.split('.')[0],
     async go(seconds = 5, fix: Fix = {}) {
       w.at += seconds * 1000
-      const kube = { ...w.kube, listRoutes: async () => w.routes, setStatus: async (n: string, s: RouteStatus) => void (w.statuses[n] = s) } as Kube
+      const kube = { ...w.kube, listRoutes: w.listRoutes, setStatus: async (n: string, s: RouteStatus) => void (w.statuses[n] = s) } as Kube
       return reconcile({ accountId: 'a'.repeat(32), tunnels: w.settings, tunnelId: '', tunnelName: '', zones: ['example.org'], tokenSecretName: 's' }, cf, kube, undefined, fix, w.memory, w.at)
     },
   }
@@ -99,6 +100,91 @@ test('removing a route removes its rule and its (managed) DNS record', async () 
   await w.go()
   assert.deepEqual(w.hosts('t1'), ['a.example.org', '*'])
   assert.deepEqual(w.dns.map((d) => d.name), ['a.example.org'])
+})
+
+test('routes that cannot be read stop the pass with nothing changed', async () => {
+  const w = world({ tunnels: { t1: {} }, routes: [route('a'), route('b')] })
+  await w.go()
+  const was = structuredClone([w.tunnels, w.dns, w.store.secret])
+  w.writes.length = w.store.writes = 0
+  // From here on the real client reads the answer of the API server.
+  let answer: () => Response = () => new Response()
+  w.listRoutes = makeKube({ server: 'https://k', namespace: 'n', tokenFile: '/x' }, async () => answer(), () => 'sa').listRoutes
+  for (const [reply, why] of [
+    [() => new Response('404 page not found\n', { status: 404 }), /TunnelRoute definition .* is missing.*nothing was changed/],
+    [() => new Response('{"kind":"Status","code":404}', { status: 404 }), /TunnelRoute definition .* is missing/],
+    [() => new Response('{"items":[{"meta'), /not a list.*nothing was changed/],
+    [() => new Response('{}'), /not a list/],
+    [() => new Response('{"items":null}'), /not a list/],
+  ] as const) {
+    answer = reply
+    await assert.rejects(w.go(), why)
+    assert.deepEqual([w.writes, w.store.writes], [[], 0])
+    assert.deepEqual([w.tunnels, w.dns, w.store.secret], was)
+  }
+})
+
+test('when every route is gone at once, what was written stays until it is restored or removed', async () => {
+  const routes = [{ ...route('a'), path: '^/api', originRequest: { noTLSVerify: true } }, route('b'), route('c', 't2')]
+  const w = world({ tunnels: { t1: { ingress: [rule('theirs'), C404] }, t2: {} }, settings: [{ id: 't1', run: true }, { id: 't2' }], routes })
+  await w.go()
+  const was = structuredClone([w.hosts('t1'), w.hosts('t2'), w.dns])
+  const now = () => [w.hosts('t1'), w.hosts('t2'), w.dns]
+  const missing = (r: { tunnels: { missing: { key: string }[] }[] }) => r.tunnels.map((t) => t.missing.map((m) => m.key))
+  w.writes.length = 0
+  w.routes = []
+  for (let i = 0; i < 2; i++) {
+    const r = await w.go()
+    assert.deepEqual(missing(r), [['a.example.org ^/api', 'b.example.org '], ['c.example.org ']])
+    assert.deepEqual(r.tunnels[0]!.missing[0]!.rule, { hostname: 'a.example.org', path: '^/api', service: routes[0]!.service, originRequest: { noTLSVerify: true } })
+  }
+  // One comes back, and a new one is added; a restart in between forgets nothing.
+  w.memory = newMemory()
+  w.routes = [routes[1]!, route('new')]
+  assert.deepEqual(missing(await w.go()), [['a.example.org ^/api'], ['c.example.org ']])
+  assert.deepEqual(w.writes, ['rules t1', 'create new.example.org'])
+  // Removing one of the others is ordinary.
+  w.routes = [routes[1]!]
+  await w.go()
+  assert.deepEqual(now(), was)
+  // Somebody decides about one; the other is restored.
+  assert.deepEqual(missing(await w.go(5, { drop: ['c.example.org '] })), [['a.example.org ^/api'], []])
+  assert.deepEqual([w.hosts('t2'), w.dnsOf('c.example.org'), w.hosts('t1').length], [['*'], undefined, 4])
+  w.routes = routes.slice(0, 2)
+  w.writes.length = 0
+  assert.deepEqual(missing(await w.go()), [[], []])
+  assert.deepEqual([w.writes, w.statuses.a!.state], [[], 'Ready'])
+  assert.equal(w.store.secret!.metadata.annotations[`${NS}/missing-routes`], undefined)
+  // The last ones, removed on purpose: nothing asks again.
+  w.routes = []
+  await w.go(5, { drop: ['a.example.org ^/api', 'b.example.org '] })
+  assert.deepEqual([w.hosts('t1'), w.dns], [['theirs.example.org', '*'], []])
+  w.writes.length = 0
+  assert.deepEqual([missing(await w.go()), w.writes], [[[], []], []])
+})
+
+test('a missing hostname stays untouched when its rule or its tunnel cannot be seen either', async () => {
+  const w = world({ tunnels: { t1: {} }, routes: [route('a'), route('b')] })
+  await w.go()
+  w.routes = []
+  w.tunnels.t1!.broken = true
+  assert.equal((await w.go()).tunnels[0]!.missing.length, 2)
+  w.tunnels.t1!.broken = false
+  w.tunnels.t1!.ingress = [C404]
+  w.routes = [route('b')]
+  const r = await w.go()
+  assert.deepEqual(r.tunnels[0]!.missing.map((m) => m.key), ['a.example.org '])
+  assert.deepEqual(w.dns.map((d) => d.name).sort(), ['a.example.org', 'b.example.org'])
+})
+
+test('a hostname between two tunnels is missing from one of them only', async () => {
+  const w = world({ tunnels: { t1: {}, t2: {} }, settings: [{ id: 't1' }, { id: 't2' }], routes: [route('a')] })
+  await w.go()
+  w.routes = [route('a', 't2')]
+  await w.go()
+  w.routes = []
+  assert.deepEqual((await w.go()).tunnels.map((t) => t.missing.length), [1, 0])
+  assert.equal(w.dnsOf('a.example.org'), 't1')
 })
 
 test('a tunnel keeps the routes it has, pass after pass, until somebody says otherwise', async () => {

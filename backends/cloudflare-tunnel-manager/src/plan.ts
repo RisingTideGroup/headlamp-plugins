@@ -92,6 +92,8 @@ export interface TunnelResult {
   tokenKey: string | null
   error: string
   differences: Difference[]
+  /** Rules written here whose TunnelRoute vanished with all the others: kept until somebody restores or removes them. */
+  missing: { key: string; rule: IngressRule }[]
   /** Hostnames whose DNS still points at another tunnel. */
   waiting: string[]
   elsewhere: Plan['elsewhere']
@@ -112,6 +114,18 @@ export function ruleValue(r: IngressRule): string {
         : v
   const origin = r.originRequest && Object.keys(r.originRequest).length ? sorted(r.originRequest) : null
   return JSON.stringify([r.service, origin])
+}
+
+/** A rule from its key and value: what a base knows about it. */
+export function ruleOf(key: string, value: string): IngressRule {
+  const at = key.indexOf(' ')
+  const [service, originRequest] = JSON.parse(value) as [string, Record<string, unknown> | null]
+  return {
+    ...(at > 0 ? { hostname: key.slice(0, at) } : {}),
+    ...(key.slice(at + 1) ? { path: key.slice(at + 1) } : {}),
+    service,
+    ...(originRequest ? { originRequest } : {}),
+  }
 }
 
 /** Exact before wildcard (and no hostname last), longer before shorter, path before no path, then by name. */
@@ -143,7 +157,7 @@ export function mergeRules(
   ours: { route: string; rule: IngressRule }[],
   theirs: IngressRule[],
   base: Base,
-  hold: (hostname: string) => boolean = () => false,
+  hold: (hostname: string, key: string) => boolean = () => false,
 ): { ingress: IngressRule[]; base: Base; differences: Difference[] } {
   const wanted = new Map([...ours, { route: '', rule: CATCH_ALL }].map((o) => [ruleKey(o.rule), o]))
   const ingress: IngressRule[] = []
@@ -152,7 +166,7 @@ export function mergeRules(
   const seen = new Set<string>()
   const decide = (key: string, there: IngressRule | null) => {
     const our = wanted.get(key) ?? null
-    if (!our && there?.hostname && hold(there.hostname)) {
+    if (!our && key !== ' ' && hold(key.split(' ')[0]!, key)) {
       if (base[key] !== undefined) nextBase[key] = base[key]
       return there
     }
@@ -246,6 +260,8 @@ export function planTunnel(input: {
   mayMove?: (d: DnsRecord) => boolean
   /** Hostnames that now belong to another tunnel, but whose requests can still arrive at this one. */
   hold?: Set<string>
+  /** Keys of rules that stay although no route has them, with their DNS records. */
+  keep?: Set<string>
   /** Hostnames that have a route on any tunnel: their records are not deleted. */
   routed?: Set<string>
 }): Plan {
@@ -255,7 +271,7 @@ export function planTunnel(input: {
   const moveDns: DnsRecord[] = []
   const elsewhere: Plan['elsewhere'] = []
   const createDns: { zoneId: string; name: string }[] = []
-  const wanted = new Set<string>(input.routed)
+  const wanted = new Set<string>([...(input.routed ?? []), ...[...(input.keep ?? [])].map((k) => k.split(' ')[0]!)])
   const seen = new Map<string, string>() // hostname+path -> route name
 
   for (const r of [...routes].sort((a, b) => a.name.localeCompare(b.name))) {
@@ -306,7 +322,7 @@ export function planTunnel(input: {
     statuses[r.name] = { state: 'Ready', message: `${r.hostname} -> ${r.service}` }
   }
 
-  const merged = mergeRules(rules, input.current, input.base, (h) => !!input.hold?.has(h.toLowerCase()))
+  const merged = mergeRules(rules, input.current, input.base, (h, key) => !!input.hold?.has(h) || !!input.keep?.has(key))
   for (const r of merged.ingress) if (r.hostname) wanted.add(r.hostname)
   // A route that is here but not Ready says so itself.
   const notReady = new Set(routes.filter((r) => statuses[r.name]?.state !== 'Ready').map(ruleKey))

@@ -11,10 +11,14 @@
 // to the new tunnel; on a later pass, when cloudflared has had time to fetch them and one is connected,
 // its DNS record moves; and the old tunnel's rules go only once requests have stopped arriving there.
 // Until the record has moved, the route is Waiting, not Ready.
+//
+// When every TunnelRoute is gone at once, that is more likely an accident (their definition was deleted
+// and installed again) than a wish. What was written for them then stays in Cloudflare, is remembered
+// as missing, and goes only when somebody says so; a route that comes back is an ordinary one again.
 
 import type { Cloudflare, Named, Tunnel } from './cloudflare.ts'
-import { tokenKey, type Kube } from './kube.ts'
-import { assignRoutes, MANAGED_COMMENT, planTunnel, ruleKey, ruleValue, sameIngress, zoneFor, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus, type TunnelResult } from './plan.ts'
+import { tokenKey, type Kube, type Missing } from './kube.ts'
+import { assignRoutes, MANAGED_COMMENT, planTunnel, ruleKey, ruleOf, ruleValue, sameIngress, zoneFor, type Base, type DnsRecord, type IngressRule, type RouteSpec, type RouteStatus, type TunnelResult } from './plan.ts'
 import type { Settings, TunnelRef } from './settings.ts'
 
 export interface ReconcileConfig extends Settings {
@@ -65,6 +69,8 @@ export interface Fix {
   useCluster?: { tunnel: string; key: string }
   /** A hostname whose CNAME goes elsewhere: point it at its route's tunnel. */
   pointHere?: string
+  /** Keys of rules to remove from Cloudflare although every TunnelRoute is gone. */
+  drop?: string[]
 }
 
 const targetOf = (id: string) => `${id}.cfargotunnel.com`
@@ -108,7 +114,7 @@ export async function reconcile(
 
   /** Read one tunnel as it is, creating it if the settings name one that doesn't exist. */
   async function open(ref: TunnelRef): Promise<Work> {
-    const out: TunnelResult = { id: ref.id, name: ref.name, status: '', connectors: null, tokenKey: null, error: '', differences: [], waiting: [], elsewhere: [] }
+    const out: TunnelResult = { id: ref.id, name: ref.name, status: '', connectors: null, tokenKey: null, error: '', differences: [], missing: [], waiting: [], elsewhere: [] }
     const w: Work = { ref, out, created: false, current: [], base: {} }
     try {
       let tunnel: Tunnel | null = ref.id ? await cf.getTunnel(ref.id) : await cf.findTunnel(ref.name)
@@ -138,6 +144,30 @@ export async function reconcile(
 
   // What DNS already has: each route hostname's records, and every record pointing at a tunnel of ours.
   const dns = await readDns(cf, routes, allowed, work.filter((w) => !w.out.error).map((w) => targetOf(w.out.id)))
+
+  // Remembered before anything is written: from the next route on, nothing else tells these from removed ones.
+  const missing = findMissing()
+  if (Object.keys(missing).length || Object.keys(before.missing).length) await kube.saveMissing(secret, missing)
+
+  function findMissing(): Missing {
+    const have = new Set(routes.map(ruleKey))
+    const found: Missing = {}
+    for (const w of work) {
+      const id = w.out.id
+      const base = before.bases[id] ?? w.base
+      const keys = (routes.length ? before.missing[id] ?? [] : Object.keys(base)).filter((k) => {
+        if (k === ' ' || base[k] === undefined || have.has(k) || fix.drop?.includes(k)) return false
+        // On its way between two tunnels: it is missing from the one its DNS record points at.
+        const at = dns.find((d) => d.name === k.split(' ')[0] && d.type === 'CNAME')?.content
+        return !at || at === targetOf(id) || !work.some((o) => targetOf(o.out.id) === at && (before.bases[o.out.id] ?? o.base)[k] !== undefined)
+      })
+      if (!id || !keys.length) continue
+      found[id] = keys
+      w.out.missing = keys.map((key) => ({ key, rule: ruleOf(key, base[key]!) }))
+      if (!before.missing[id]) log(`tunnel ${w.out.name || id}: every TunnelRoute is gone; ${keys.length} rule(s) stay in Cloudflare until they are restored or removed in Headlamp`)
+    }
+    return found
+  }
 
   // A record may move to its route's tunnel if it is ours and on a tunnel we use or used, if it is on
   // one whose rules for that hostname are ours, or if somebody asked for it.
@@ -185,7 +215,7 @@ export async function reconcile(
     const mine = byTunnel.get(id) ?? []
     const plan = planTunnel({
       routes: mine, zones, target, zoneIds: Object.fromEntries(allowed.map((z) => [z.name, z.id])), dns, current: w.current, base,
-      mayMove, hold, routed: new Set(routes.map((r) => r.hostname)),
+      mayMove, hold, keep: new Set(missing[id]), routed: new Set(routes.map((r) => r.hostname)),
     })
     if (!sameIngress(w.current, plan.ingress)) {
       await cf.putIngress(id, plan.ingress)
